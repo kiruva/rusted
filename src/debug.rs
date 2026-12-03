@@ -1,4 +1,4 @@
-//! Debug session: build -> gdb (DAP) -> breakpoints, stepping, stack, variables, console.
+//! Debug session: build -> gdb or lldb-dap (DAP) -> breakpoints, stepping, stack, variables, console.
 use crate::cargo_build::{self, BuildMsg};
 use crate::dap::Dap;
 use serde_json::{Value, json};
@@ -105,18 +105,61 @@ pub struct Debugger {
     _tty_slave: Option<File>,
     pub break_on_panic: bool,
     pub title: String,
+    adapter: Adapter,
+    /// last step command and the source line it started from (to skip lldb's extra locations of the same line)
+    stepping: Option<(&'static str, Option<(PathBuf, usize)>)>,
+    last_reason: String,
 }
 
 fn open_pty() -> Option<(File, File, String)> {
     unsafe {
         let (mut m, mut s) = (0, 0);
         let mut name = [0 as libc::c_char; 128];
-        if libc::openpty(&mut m, &mut s, name.as_mut_ptr(), std::ptr::null(), std::ptr::null()) != 0 {
+        if libc::openpty(&mut m, &mut s, name.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
             return None;
         }
         let path = std::ffi::CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned();
         Some((File::from_raw_fd(m), File::from_raw_fd(s), path))
     }
+}
+
+/// Which DAP adapter drives the debuggee.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Adapter {
+    Gdb,
+    Lldb,
+}
+
+/// The adapter to use and the program to start it with. macOS has no gdb: use Xcode's (or LLVM's) lldb-dap.
+fn find_adapter() -> (Adapter, String) {
+    if cfg!(target_os = "macos") {
+        if let Some(p) = find_lldb_dap() {
+            return (Adapter::Lldb, p);
+        }
+    }
+    (Adapter::Gdb, "gdb".into())
+}
+
+fn find_lldb_dap() -> Option<String> {
+    let usable = |p: &str| std::process::Command::new(p).arg("--help").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok();
+    if let Ok(p) = std::env::var("RUSTED_LLDB_DAP") {
+        if usable(&p) {
+            return Some(p);
+        }
+    }
+    let mut cands: Vec<String> = vec!["lldb-dap".into(), "lldb-vscode".into()];
+    if let Ok(o) = std::process::Command::new("xcrun").args(["-f", "lldb-dap"]).output() {
+        if o.status.success() {
+            cands.insert(0, String::from_utf8_lossy(&o.stdout).trim().to_string());
+        }
+    }
+    cands.extend(["/opt/homebrew/opt/llvm/bin/lldb-dap".into(), "/usr/local/opt/llvm/bin/lldb-dap".into()]);
+    cands.into_iter().find(|c| usable(c))
+}
+
+/// Placeholder in the console input for the active adapter.
+pub fn repl_hint() -> &'static str {
+    if cfg!(target_os = "macos") { "evaluate / `lldb command" } else { "evaluate / gdb command" }
 }
 
 fn rust_etc() -> Option<String> {
@@ -150,6 +193,9 @@ impl Debugger {
             _tty_slave: None,
             break_on_panic: true,
             title: String::new(),
+            adapter: Adapter::Gdb,
+            stepping: None,
+            last_reason: String::new(),
         }
     }
 
@@ -168,7 +214,7 @@ impl Debugger {
         }
     }
 
-    /// Build the target, then launch it under gdb. `bps`: breakpoints per file (0-based lines).
+    /// Build the target, then launch it under the debug adapter. `bps`: breakpoints per file (0-based lines).
     pub fn start(&mut self, spec: BuildSpec, title: &str, bps: HashMap<PathBuf, Vec<usize>>) {
         self.stop();
         self.reset_session();
@@ -220,12 +266,46 @@ impl Debugger {
         }
     }
 
-    fn launch_gdb(&mut self, exe: PathBuf) {
-        let Some(spec) = &self.spec else { return };
+    fn launch_adapter(&mut self, exe: PathBuf) {
+        let (adapter, program) = find_adapter();
+        self.adapter = adapter;
+        let args = match adapter {
+            Adapter::Gdb => match self.gdb_args() {
+                Some(a) => a,
+                None => return,
+            },
+            Adapter::Lldb => vec![],
+        };
+        match Dap::start(&self.ctx, &program, &args) {
+            Ok(mut dap) => {
+                let id = dap.request(
+                    "initialize",
+                    json!({"clientID": "rusted", "adapterID": if adapter == Adapter::Gdb { "gdb" } else { "lldb-dap" },
+                           "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path", "supportsVariableType": true}),
+                );
+                self.pending.insert(id, Pending::Init);
+                self.dap = Some(dap);
+                self.phase = Phase::Launching;
+                self.exe = Some(exe);
+            }
+            Err(e) => {
+                let hint = match adapter {
+                    Adapter::Gdb => "install gdb (with Python) to debug",
+                    Adapter::Lldb => "install Xcode or the Command Line Tools to debug",
+                };
+                self.log(Con::Error, format!("{e} — {hint}"));
+                self.phase = Phase::Ended;
+            }
+        }
+    }
+
+    /// gdb arguments; also sets up the pty the program's output arrives through. None: failed (session ended).
+    fn gdb_args(&mut self) -> Option<Vec<String>> {
+        let spec = self.spec.as_ref()?;
         let Some((master, slave, tty)) = open_pty() else {
             self.log(Con::Error, "cannot allocate a pty for the program's output");
             self.phase = Phase::Ended;
-            return;
+            return None;
         };
         // program output arrives through the pty so it never mixes with the debugger protocol
         let (tx, rx) = mpsc::channel();
@@ -267,23 +347,22 @@ impl Debugger {
         for (k, v) in &spec.env {
             args.extend(["-iex".into(), format!("set environment {k}={v}")]);
         }
-        match Dap::start(&self.ctx, "gdb", &args) {
-            Ok(mut dap) => {
-                let id = dap.request(
-                    "initialize",
-                    json!({"clientID": "rusted", "adapterID": "gdb", "linesStartAt1": true, "columnsStartAt1": true,
-                           "pathFormat": "path", "supportsVariableType": true}),
-                );
-                self.pending.insert(id, Pending::Init);
-                self.dap = Some(dap);
-                self.phase = Phase::Launching;
-                self.exe = Some(exe);
-            }
-            Err(e) => {
-                self.log(Con::Error, format!("{e} — install gdb (with Python) to debug"));
-                self.phase = Phase::Ended;
+        Some(args)
+    }
+
+    /// The DAP `launch` arguments for the active adapter.
+    fn launch_args(&self, exe: &Path, spec: &BuildSpec) -> Value {
+        let mut a = json!({"program": exe.to_string_lossy(), "args": spec.run_args, "cwd": spec.cwd.to_string_lossy()});
+        if self.adapter == Adapter::Lldb {
+            a["env"] = json!(spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>());
+            a["stopOnEntry"] = json!(false);
+            // Rust-aware value formatting (String, Vec, Option, ...), same as the gdb pretty-printers
+            if let Some(etc) = rust_etc() {
+                // lldb_lookup.py registers its own formatters on import
+                a["initCommands"] = json!([format!("command script import \"{etc}/lldb_lookup.py\"")]);
             }
         }
+        a
     }
 
     fn send(&mut self, cmd: &str, args: Value, p: Pending) {
@@ -310,9 +389,10 @@ impl Debugger {
         );
     }
 
-    fn step_cmd(&mut self, cmd: &str) {
+    fn step_cmd(&mut self, cmd: &'static str) {
         if self.phase == Phase::Stopped {
             let t = self.thread;
+            self.stepping = (cmd != "continue").then(|| (cmd, self.frames.get(self.selected).and_then(|f| Some((f.path.clone()?, f.line)))));
             self.phase = Phase::Running;
             self.send(cmd, json!({"threadId": t}), Pending::Other);
         }
@@ -407,7 +487,7 @@ impl Debugger {
             match (ok, exe) {
                 (true, Some(exe)) => {
                     self.log(Con::Build, format!("built {}", exe.display()));
-                    self.launch_gdb(exe);
+                    self.launch_adapter(exe);
                 }
                 (true, None) => {
                     self.log(Con::Error, "build succeeded but produced no executable");
@@ -462,6 +542,19 @@ impl Debugger {
                 }
                 self.send("configurationDone", json!({}), Pending::Other);
             }
+            "output" if self.adapter == Adapter::Lldb => {
+                // lldb-dap forwards the program's stdout/stderr as output events; everything else is debugger chatter
+                let text = body["output"].as_str().unwrap_or("").trim_end_matches('\n').to_string();
+                let k = match body["category"].as_str() {
+                    Some("stdout") | Some("stderr") => Con::Program,
+                    _ => Con::Debugger,
+                };
+                if !text.is_empty() {
+                    for l in text.lines() {
+                        self.log(k, l.to_string());
+                    }
+                }
+            }
             "output" => {
                 // gdb prints its banner before the session starts; ignore it
                 if self.initialized {
@@ -478,9 +571,10 @@ impl Debugger {
                 self.phase = Phase::Stopped;
                 self.thread = body["threadId"].as_i64().unwrap_or(self.thread);
                 let reason = body["reason"].as_str().unwrap_or("stopped").to_string();
-                if reason != "step" {
+                if reason != "step" && !(self.adapter == Adapter::Lldb && reason == "breakpoint" && self.stepping.is_some()) {
                     self.log(Con::Debugger, format!("stopped: {reason}"));
                 }
+                self.last_reason = reason;
                 self.frames.clear();
                 self.vars.clear();
                 self.requested.clear();
@@ -530,7 +624,7 @@ impl Debugger {
             Pending::Init => {
                 let exe = self.exe.clone().unwrap();
                 let spec = self.spec.as_ref().unwrap();
-                let args = json!({"program": exe.to_string_lossy(), "args": spec.run_args, "cwd": spec.cwd.to_string_lossy()});
+                let args = self.launch_args(&exe, spec);
                 self.send("launch", args, Pending::Launch);
             }
             Pending::Launch => {
@@ -553,6 +647,21 @@ impl Debugger {
                             .collect()
                     })
                     .unwrap_or_default();
+                // lldb gives a breakpoint line several locations; stepping onto the next one of the line we
+                // just left is not a real stop, so keep stepping
+                if let Some((cmd, Some((path, line)))) = self.stepping.take() {
+                    let top = self.frames.first();
+                    if self.adapter == Adapter::Lldb
+                        && self.last_reason == "breakpoint"
+                        && top.is_some_and(|f| f.path.as_deref() == Some(path.as_path()) && f.line == line)
+                    {
+                        let t = self.thread;
+                        self.stepping = Some((cmd, Some((path, line))));
+                        self.phase = Phase::Running;
+                        self.send(cmd, json!({"threadId": t}), Pending::Other);
+                        return;
+                    }
+                }
                 // land on the first frame that has source we can show
                 let sel = self.frames.iter().position(|f| f.path.as_ref().is_some_and(|p| p.exists())).unwrap_or(0);
                 self.select_frame(sel);
@@ -692,7 +801,7 @@ mod tests {
             }
             next.is_some()
         }));
-        assert_eq!(next, Some(13));
+        assert_eq!(next, Some(13), "console: {:#?} frames: {:#?}", d.console, d.frames);
         d.resume();
         assert!(pump(&mut d, 30, |d, _| d.phase == Phase::Ended), "did not end: {:?}", d.phase);
         assert!(d.console.iter().any(|(k, l)| *k == Con::Program && l.contains("55 [1, 2, 3] hi")), "program output missing: {:#?}", d.console);

@@ -1,4 +1,4 @@
-//! CPU profiler: build (release + debuginfo) -> run under the LD_PRELOAD sampler -> symbolize -> flame graph.
+//! CPU profiler: build (release + debuginfo) -> run with the injected sampler (LD_PRELOAD / DYLD_INSERT_LIBRARIES) -> symbolize -> flame graph.
 use crate::cargo_build::{self, BuildMsg};
 use crate::debug::BuildSpec;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
@@ -10,7 +10,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-const PRELOAD_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/librusted_prof.so"));
+const PRELOAD_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rusted_prof.lib"));
+
+#[cfg(target_os = "macos")]
+const PRELOAD_VAR: &str = "DYLD_INSERT_LIBRARIES";
+#[cfg(target_os = "macos")]
+const PRELOAD_FILE: &str = "librusted_prof.dylib";
+#[cfg(not(target_os = "macos"))]
+const PRELOAD_VAR: &str = "LD_PRELOAD";
+#[cfg(not(target_os = "macos"))]
+const PRELOAD_FILE: &str = "librusted_prof.so";
 
 pub fn available() -> bool {
     !PRELOAD_SO.is_empty()
@@ -32,6 +41,8 @@ pub struct Raw {
     pub threads: Vec<(u32, String)>,
     /// (thread id, return addresses innermost first)
     pub samples: Vec<(u32, Vec<u64>)>,
+    /// symbol names the sampler resolved itself, by probe address (macOS shared-cache libraries)
+    pub syms: HashMap<u64, String>,
 }
 
 pub fn parse_raw(text: &str) -> Raw {
@@ -47,6 +58,12 @@ pub fn parse_raw(text: &str) -> Raw {
                 let (start, end, off) = (hex(p.next()), hex(p.next()), hex(p.next()));
                 if let Some(path) = p.next() {
                     raw.maps.push(RawMap { start, end, off, path: path.trim().to_string() });
+                }
+            }
+            "Y" => {
+                let mut p = rest.splitn(2, ' ');
+                if let (Some(a), Some(n)) = (p.next().and_then(|a| u64::from_str_radix(a, 16).ok()), p.next()) {
+                    raw.syms.insert(a, n.trim().to_string());
                 }
             }
             "T" => {
@@ -136,6 +153,10 @@ pub fn symbolize(raw: Raw) -> Profile {
             let map = raw.maps.iter().find(|m| probe_ip >= m.start && probe_ip < m.end);
             match map {
                 None => ids.push(id_of(format!("[unknown 0x{ip:x}]"), "", None, 0, &mut frames)),
+                Some(m) if raw.syms.contains_key(&probe_ip) && !Path::new(&m.path).exists() => {
+                    let mod_name = Path::new(&m.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    ids.push(id_of(format!("{:#}", rustc_demangle::demangle(&raw.syms[&probe_ip])), &mod_name, None, 0, &mut frames));
+                }
                 Some(m) => {
                     let module = modules.entry(m.path.clone()).or_insert_with(|| load_module(&m.path));
                     let file_off = probe_ip - m.start + m.off;
@@ -218,8 +239,10 @@ pub fn is_runtime(f: &FrameInfo) -> bool {
     ];
     f.module.contains("rusted_prof")
         || f.func == "main" // the C entry point the Rust runtime installs
+        || matches!(f.func.as_str(), "start" | "thread_start" | "_pthread_start") // macOS process / thread startup
         || (f.module.starts_with("libc.so") && f.func.contains("+0x")) // unnamed libc internals
         || (f.module.starts_with("ld-linux") && f.func.contains("+0x"))
+        || ((f.module.starts_with("libdyld") || f.module == "dyld") && f.func.contains("+0x"))
         || PREFIXES.iter().any(|p| f.func.starts_with(p))
 }
 
@@ -424,14 +447,14 @@ impl ProfileRun {
         let Some(spec) = &self.spec else { return };
         let dir = std::env::temp_dir().join(format!("rusted-prof-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let so = dir.join("librusted_prof.so");
+        let so = dir.join(PRELOAD_FILE);
         if std::fs::write(&so, PRELOAD_SO).is_err() {
             self.fail("cannot write the sampler library to the temp directory");
             return;
         }
         self.out_path = dir.join(format!("{}.prof", self.started.elapsed().as_nanos()));
         let _ = std::fs::remove_file(&self.out_path);
-        let preload = match std::env::var("LD_PRELOAD") {
+        let preload = match std::env::var(PRELOAD_VAR) {
             Ok(old) if !old.is_empty() => format!("{}:{old}", so.display()),
             _ => so.display().to_string(),
         };
@@ -439,7 +462,7 @@ impl ProfileRun {
             .args(&spec.run_args)
             .current_dir(&spec.cwd)
             .envs(spec.env.iter().cloned())
-            .env("LD_PRELOAD", preload)
+            .env(PRELOAD_VAR, preload)
             .env("RUSTED_PROF_OUT", &self.out_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

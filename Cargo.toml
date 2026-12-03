@@ -8,7 +8,7 @@ addr2line = "0.27.1"
 alacritty_terminal = "0.26.0"
 anyhow = "1.0.104"
 eframe = "0.37.0"
-egui = "0.37"
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 ignore = "0.4.34"
 libc = "0.2.191"
 object = "0.41.0"

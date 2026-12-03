@@ -8,6 +8,7 @@ mod profile;
 mod project;
 mod search;
 mod terminal;
+mod testrun;
 mod theme;
 
 use editor::lsp::{Action, Diag, Event as EdEvent, FileOp};
@@ -46,6 +47,13 @@ enum Pend {
     Rename,
     CodeActions(&'static str),
     Resolve,
+}
+
+/// Which tab the bottom panel shows.
+#[derive(PartialEq, Clone, Copy)]
+enum Bottom {
+    Terminal,
+    Tests,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -281,6 +289,8 @@ struct App {
     session_saved: Instant,
     last_title: String,
     show_term: bool,
+    bottom: Bottom,
+    tests: testrun::TestRun,
     focus_term: bool,
     focus_editor: bool,
     status: String,
@@ -352,6 +362,8 @@ impl App {
             inlay_hints: settings.inlay_hints,
             settings,
             show_term: true,
+            bottom: Bottom::Terminal,
+            tests: testrun::TestRun::new(&cc.egui_ctx),
             focus_term: false,
             focus_editor: false,
             status: String::new(),
@@ -401,6 +413,14 @@ impl App {
         };
         app.restart_terminal(&cc.egui_ctx);
         app.start_lsp();
+        let root = app.root.clone();
+        app.tests.scan(&root);
+        // dev hook: RUSTED_TESTS=1 opens the Tests tab and runs every test
+        if std::env::var_os("RUSTED_TESTS").is_some() {
+            app.bottom = Bottom::Tests;
+            let root = app.root.clone();
+            app.tests.run_all(&root);
+        }
         if std::env::args().len() <= 2 {
             app.restore_session();
         }
@@ -558,6 +578,8 @@ impl App {
         self.restart_terminal(&ctx);
         self.start_lsp();
         self.restore_session();
+        let root = self.root.clone();
+        self.tests.scan(&root);
     }
 
     fn restart_lsp(&mut self) {
@@ -913,6 +935,9 @@ impl App {
                 b.editor.mark_clean();
                 b.disk = disk_stamp(&b.path);
                 b.conflict = false;
+                if b.path.extension().is_some_and(|e| e == "rs" || e == "toml") {
+                    self.tests.mark_dirty();
+                }
                 self.status = format!("saved {}", b.path.display());
                 if let (Some(l), true) = (&self.lsp, b.editor.lsp_on) {
                     l.notify("textDocument/didSave", json!({"textDocument": {"uri": path_to_uri(&b.path)}}));
@@ -966,8 +991,27 @@ impl App {
             Cmd::SaveAll => self.save_all(),
             Cmd::CloseTab => self.close_buffer(self.active),
             Cmd::ToggleTerminal => {
-                self.show_term = !self.show_term;
+                self.show_term = !self.show_term || self.bottom != Bottom::Terminal;
+                self.bottom = Bottom::Terminal;
                 self.focus_term = self.show_term;
+            }
+            Cmd::ToggleTests => {
+                self.show_term = !self.show_term || self.bottom != Bottom::Tests;
+                self.bottom = Bottom::Tests;
+            }
+            Cmd::RunTests => {
+                self.save_all();
+                self.show_term = true;
+                self.bottom = Bottom::Tests;
+                let root = self.root.clone();
+                self.tests.run_all(&root);
+            }
+            Cmd::RerunFailedTests => {
+                self.save_all();
+                self.show_term = true;
+                self.bottom = Bottom::Tests;
+                let root = self.root.clone();
+                self.tests.rerun_failed(&root);
             }
             Cmd::ToggleProblems => self.show_problems = !self.show_problems,
             Cmd::ToggleSidebar => self.show_sidebar = !self.show_sidebar,
@@ -1565,7 +1609,7 @@ impl App {
                             k if k.starts_with("quickfix") => "💡",
                             k if k.starts_with("refactor.extract") => "✂",
                             k if k.starts_with("refactor.inline") => "⤵",
-                            k if k.starts_with("refactor.rewrite") => "✎",
+                            k if k.starts_with("refactor.rewrite") => "✏",
                             _ => "🔧",
                         };
                         if ui.selectable_label(i == a.selected, format!("{icon} {}", it.title)).clicked() {
@@ -1683,7 +1727,7 @@ impl App {
                     self.prof.cancel();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("×").clicked() {
                         close = true;
                     }
                 });
@@ -1797,7 +1841,7 @@ impl App {
                     if ui.button("▶ Continue").on_hover_text("F5").clicked() {
                         self.dbg.resume();
                     }
-                    if ui.button("⤼ Over").on_hover_text("F10").clicked() {
+                    if ui.button("➜ Over").on_hover_text("F10").clicked() {
                         self.dbg.step_over();
                     }
                     if ui.button("⤵ Into").on_hover_text("F11").clicked() {
@@ -1814,7 +1858,7 @@ impl App {
                     self.dbg.stop();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("✕").on_hover_text("Close panel (stops the session)").clicked() {
+                    if ui.small_button("×").on_hover_text("Close panel (stops the session)").clicked() {
                         close = true;
                     }
                 });
@@ -1843,7 +1887,7 @@ impl App {
                 let mut remove = None;
                 for (i, (e, v)) in self.dbg.watches.iter().enumerate() {
                     cols[0].horizontal(|ui| {
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("×").clicked() {
                             remove = Some(i);
                         }
                         ui.label(RichText::new(format!("{e} = {}", v.as_deref().unwrap_or("…"))).monospace().size(12.0));
@@ -1889,7 +1933,7 @@ impl App {
                     }
                   });
                 });
-                let c = cols[2].add(egui::TextEdit::singleline(&mut self.console_input).hint_text("evaluate / gdb command").desired_width(f32::INFINITY));
+                let c = cols[2].add(egui::TextEdit::singleline(&mut self.console_input).hint_text(crate::debug::repl_hint()).desired_width(f32::INFINITY));
                 if c.lost_focus() && cols[2].input(|i| i.key_pressed(Key::Enter)) && !self.console_input.trim().is_empty() {
                     let e = std::mem::take(&mut self.console_input);
                     self.dbg.evaluate_repl(e);
@@ -2170,7 +2214,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.check_disk();
         // ---- keyboard: VS Code style chords (most specific first) ----
-        let term_focused = self.show_term && self.terms.get(self.term_active).is_some_and(|t| t.focused);
+        let term_focused = self.show_term && self.bottom == Bottom::Terminal && self.terms.get(self.term_active).is_some_and(|t| t.focused);
         let mut cmds: Vec<Cmd> = vec![];
         let mut chords: Vec<(bool, bool, bool, Key, Cmd)> = vec![
             (true, true, false, Key::P, Cmd::CommandPalette),
@@ -2275,6 +2319,7 @@ impl eframe::App for App {
         }
         self.poll_debug();
         self.prof.poll();
+        self.tests.poll();
 
         let th = theme::theme();
         let (n_err, n_warn) = self.diags.values().flatten().fold((0, 0), |(e, w), d| match d.severity {
@@ -2311,8 +2356,12 @@ impl eframe::App for App {
                 }
                 ui.add_space(4.0);
                 for (label, cmd) in [("🔨 Build", "cargo build"), ("🧪 Test", "cargo test"), ("✔ Check", "cargo check"), ("📎 Clippy", "cargo clippy")] {
-                    if ui.button(label).on_hover_text(cmd).clicked() {
-                        self.run_in_terminal(cmd);
+                    if ui.button(label).on_hover_text(if cmd == "cargo test" { "Run all tests in the Tests panel" } else { cmd }).clicked() {
+                        if cmd == "cargo test" {
+                            self.run_cmd(Cmd::RunTests);
+                        } else {
+                            self.run_in_terminal(cmd);
+                        }
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2405,8 +2454,11 @@ impl eframe::App for App {
                 if rail_button(ui, "⚙", "Settings (Ctrl+,)", self.show_settings).clicked() {
                     self.show_settings = !self.show_settings;
                 }
-                if rail_button(ui, "⌨", "Terminal (Ctrl+`)", self.show_term).clicked() {
+                if rail_button(ui, "⌨", "Terminal (Ctrl+`)", self.show_term && self.bottom == Bottom::Terminal).clicked() {
                     self.run_cmd(Cmd::ToggleTerminal);
+                }
+                if rail_button(ui, "☑", "Tests", self.show_term && self.bottom == Bottom::Tests).clicked() {
+                    self.run_cmd(Cmd::ToggleTests);
                 }
             });
         });
@@ -2417,18 +2469,45 @@ impl eframe::App for App {
                 let (mut close, mut add) = (None, false);
                 ui.horizontal(|ui| {
                     for i in 0..self.terms.len() {
-                        if ui.selectable_label(i == self.term_active, if self.terms.len() == 1 { "⌨ Terminal".to_string() } else { format!("⌨ Terminal {}", i + 1) }).clicked() {
+                        if ui.selectable_label(self.bottom == Bottom::Terminal && i == self.term_active, if self.terms.len() == 1 { "⌨ Terminal".to_string() } else { format!("⌨ Terminal {}", i + 1) }).clicked() {
                             self.term_active = i;
+                            self.bottom = Bottom::Terminal;
                             self.focus_term = true;
                         }
                         if self.terms.len() > 1 && ui.small_button("×").clicked() {
                             close = Some(i);
                         }
                     }
-                    add = ui.small_button("＋").on_hover_text("New terminal (Ctrl+Shift+`)").clicked();
+                    add = ui.small_button("+").on_hover_text("New terminal (Ctrl+Shift+`)").clicked();
+                    ui.separator();
+                    let badge = self.tests.badge();
+                    let label = if badge.is_empty() { "☑ Tests".to_string() } else { format!("☑ Tests  {badge}") };
+                    if ui.selectable_label(self.bottom == Bottom::Tests, label).clicked() {
+                        self.bottom = Bottom::Tests;
+                    }
                 });
-                if let Some(t) = self.terms.get_mut(self.term_active) {
+                let mut test_actions = vec![];
+                if self.bottom == Bottom::Tests {
+                    let root = self.root.clone();
+                    test_actions = self.tests.ui(ui, &root);
+                } else if let Some(t) = self.terms.get_mut(self.term_active) {
                     t.ui(ui, &mut self.focus_term);
+                }
+                for a in test_actions {
+                    match a {
+                        testrun::Action::Open(path, line) => self.open_at(&path, line, 0),
+                        testrun::Action::Debug(spec, title) => {
+                            self.save_all();
+                            self.show_debug = true;
+                            let bps = self.all_breakpoints();
+                            self.dbg.start(spec, &title, bps);
+                        }
+                        testrun::Action::Profile(spec, title) => {
+                            self.save_all();
+                            self.show_profile = true;
+                            self.prof.start(spec, &title);
+                        }
+                    }
                 }
                 if let Some(i) = close {
                     self.close_terminal(i);
@@ -2452,7 +2531,7 @@ impl eframe::App for App {
             egui::Panel::bottom("references").show_separator_line(false).frame(card(0, 4)).resizable(true).default_size(200.0).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{} — {}", r.title, r.items.len())).strong());
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("×").clicked() {
                         close_refs = true;
                     }
                 });
@@ -2513,10 +2592,10 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Explorer").strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("📁＋").on_hover_text("New folder").clicked() {
+                                if ui.small_button("📁+").on_hover_text("New folder").clicked() {
                                     self.run_cmd(Cmd::NewFolder);
                                 }
-                                if ui.small_button("📄＋").on_hover_text("New file").clicked() {
+                                if ui.small_button("📄+").on_hover_text("New file").clicked() {
                                     self.run_cmd(Cmd::NewFile);
                                 }
                             });

@@ -212,7 +212,7 @@ impl Editor {
                     if ui.small_button("↓").clicked() {
                         act = Some(Act::Next);
                     }
-                    if ui.small_button("✕").clicked() {
+                    if ui.small_button("×").clicked() {
                         act = Some(Act::Close);
                     }
                 });
