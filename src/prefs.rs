@@ -403,7 +403,7 @@ fn scan() -> Vec<Dep> {
 
 pub fn about_ui(ui: &mut egui::Ui) {
     let th = theme();
-    let version = env!("CARGO_PKG_VERSION");
+    let version = env!("RUSTED_VERSION");
     let commit = env!("RUSTED_GIT");
     let built = env!("RUSTED_BUILT");
     let rustc = env!("RUSTED_RUSTC");

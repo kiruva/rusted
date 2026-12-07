@@ -32,6 +32,10 @@ fn about_info() {
     }
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     println!("cargo:rustc-env=RUSTED_GIT={git}");
+    // CI sets RUSTED_VERSION from GitVersion; local builds say they're dev builds
+    println!("cargo:rerun-if-env-changed=RUSTED_VERSION");
+    let version = std::env::var("RUSTED_VERSION").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| format!("{}-dev", std::env::var("CARGO_PKG_VERSION").unwrap()));
+    println!("cargo:rustc-env=RUSTED_VERSION={version}");
     println!("cargo:rustc-env=RUSTED_RUSTC={}", run(&rustc, &["--version"]).unwrap_or_default());
     println!("cargo:rustc-env=RUSTED_BUILT={}", run("date", &["+%Y-%m-%d %H:%M"]).unwrap_or_default());
     for p in [".git/HEAD", ".git/index"] {

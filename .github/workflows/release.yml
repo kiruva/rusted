@@ -1,0 +1,82 @@
+name: Release
+
+# Run by hand from the Actions tab: GitVersion picks the version, tags it and publishes binaries.
+# Pushing a v* tag yourself works too.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      semver: ${{ steps.gv.outputs.semVer }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gittools/actions/gitversion/setup@v3
+        with:
+          versionSpec: '6.x'
+      - id: gv
+        uses: gittools/actions/gitversion/execute@v3
+      - name: Tag
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          tag="v${{ steps.gv.outputs.semVer }}"
+          if git rev-parse "$tag" >/dev/null 2>&1; then
+            echo "$tag already exists. Add a commit (or +semver: minor) first." >&2
+            exit 1
+          fi
+          git tag "$tag"
+          git push origin "$tag"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04 # older glibc, so the binary runs on more distros
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTED_VERSION: ${{ needs.version.outputs.semver }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          name="rusted-v${RUSTED_VERSION}-${{ matrix.target }}"
+          mkdir "$name"
+          cp target/release/rusted README.md LICENSE "$name/"
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: '*.tar.gz'
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ needs.version.outputs.semver }}" *.tar.gz \
+            --repo "${{ github.repository }}" --title "rusted v${{ needs.version.outputs.semver }}" --generate-notes

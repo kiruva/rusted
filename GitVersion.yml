@@ -1,0 +1,11 @@
+# Version comes from git history. Bump with commit message:
+#   +semver: major | minor | patch | none
+workflow: GitHubFlow/v1
+next-version: 0.1.0
+branches:
+  main:
+    increment: Patch
+    mode: ContinuousDeployment
+    label: ''
+  pull-request:
+    label: pr
