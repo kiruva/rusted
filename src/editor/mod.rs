@@ -133,6 +133,8 @@ pub struct Editor {
     /// Screen position just below the primary caret (for popups owned by the app).
     pub caret_screen: Option<egui::Pos2>,
     pub focus_requested: bool,
+    /// A command picked from the right-click menu, for the app to run.
+    pub menu_cmd: Option<crate::palette::Cmd>,
 }
 
 fn is_word(c: char) -> bool {
@@ -201,6 +203,7 @@ impl Editor {
             max_cols_cache: (u64::MAX, 0),
             caret_screen: None,
             focus_requested: false,
+            menu_cmd: None,
         }
     }
 

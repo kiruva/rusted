@@ -136,6 +136,18 @@ impl Editor {
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
             }
+            // right click: move the caret there unless it lands inside the selection, then show the menu
+            if resp.secondary_clicked() {
+                if let Some(p) = ui.input(|i| i.pointer.interact_pos()).filter(|p| p.x >= clip.min.x + gutter_w) {
+                    let at = pos_at(self, &geo, p);
+                    if !self.sels.iter().any(|s| !s.is_empty() && s.start() <= at && at <= s.end()) {
+                        self.set_caret(at, false);
+                    }
+                }
+                ui.memory_mut(|mem| mem.request_focus(resp.id));
+                self.completion = None;
+            }
+            resp.context_menu(|ui| self.context_menu(ui));
 
             // mouse input (fold toggles etc.) may have changed things too
             let (geo, lines, _, first_row, last_row, first, last) = if (self.version, self.fold_gen) != geo_key {
@@ -598,6 +610,80 @@ impl Editor {
         });
     }
 
+    fn context_menu(&mut self, ui: &mut Ui) {
+        use crate::keymap::label;
+        use crate::palette::Cmd;
+        ui.set_min_width(230.0);
+        let item = |ui: &mut Ui, text: &str, keys: String, enabled: bool| ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(keys)).clicked();
+        let mut pick = None;
+        let lsp = self.lsp_on;
+        for (cmd, text) in [
+            (Cmd::GotoDefinition, "Go to Definition"),
+            (Cmd::GoToTypeDefinition, "Go to Type Definition"),
+            (Cmd::GoToImplementation, "Go to Implementations"),
+            (Cmd::FindReferences, "Find All References"),
+        ] {
+            if item(ui, text, label(cmd), lsp) {
+                pick = Some(cmd);
+            }
+        }
+        ui.separator();
+        for (cmd, text) in [(Cmd::Rename, "Rename Symbol"), (Cmd::QuickFix, "Quick Fix…"), (Cmd::Refactor, "Refactor…")] {
+            if item(ui, text, label(cmd), lsp) {
+                pick = Some(cmd);
+            }
+        }
+        if item(ui, "Format Document", label(Cmd::FormatDocument), lsp) {
+            pick = Some(Cmd::FormatDocument);
+        }
+        ui.separator();
+        if item(ui, "Cut", "Ctrl+X".into(), true) {
+            // like VS Code: with no selection, cut / copy take the whole line
+            let t = self.cut();
+            ui.ctx().copy_text(t);
+        }
+        if item(ui, "Copy", "Ctrl+C".into(), true) {
+            ui.ctx().copy_text(self.selected_text());
+        }
+        if item(ui, "Paste", "Ctrl+V".into(), true) {
+            // the window reads the clipboard and delivers it as a paste event next frame
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        ui.separator();
+        if item(ui, "Select All", "Ctrl+A".into(), true) {
+            self.select_all();
+        }
+        if item(ui, "Toggle Line Comment", "Ctrl+/".into(), true) {
+            self.toggle_comment();
+        }
+        ui.separator();
+        if item(ui, "Toggle Breakpoint", label(Cmd::ToggleBreakpoint), true) {
+            pick = Some(Cmd::ToggleBreakpoint);
+        }
+        let line = self.line_of(self.sels.last().map_or(0, |s| s.head));
+        if self.runnable_at(line).is_some() {
+            if item(ui, "Run", label(Cmd::RunAtCursor), true) {
+                pick = Some(Cmd::RunAtCursor);
+            }
+            if item(ui, "Debug", label(Cmd::DebugAtCursor), true) {
+                pick = Some(Cmd::DebugAtCursor);
+            }
+        }
+        if crate::markdown::is_markdown(&self.ext) {
+            ui.separator();
+            if item(ui, "Toggle Preview", label(Cmd::MarkdownPreview), true) {
+                pick = Some(Cmd::MarkdownPreview);
+            }
+        }
+        ui.separator();
+        if item(ui, "Command Palette…", label(Cmd::CommandPalette), true) {
+            pick = Some(Cmd::CommandPalette);
+        }
+        if pick.is_some() {
+            self.menu_cmd = pick;
+        }
+    }
+
     fn handle_keys(&mut self, ui: &mut Ui) {
         let events = ui.input(|i| i.events.clone());
         for ev in events {
@@ -655,13 +741,6 @@ impl Editor {
                         }
                         Key::Delete => self.delete(cmd),
                         Key::Space if cmd && !sh => self.request_completion(None),
-                        Key::F12 => {
-                            let h = self.sels.last().unwrap().head;
-                            let (line, col) = self.lsp_pos(h);
-                            if self.lsp_on {
-                                self.events.push(super::lsp::Event::Definition { line, col });
-                            }
-                        }
                         Key::Tab => self.tab(sh),
                         Key::Escape if self.signature.is_some() => self.signature = None,
                         Key::Escape if self.snippet.is_some() => self.snippet = None,

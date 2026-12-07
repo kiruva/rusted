@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-const PRELOAD_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rusted_prof.lib"));
+pub(crate) const PRELOAD_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rusted_prof.lib"));
 
 #[cfg(target_os = "macos")]
 const PRELOAD_VAR: &str = "DYLD_INSERT_LIBRARIES";

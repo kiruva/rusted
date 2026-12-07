@@ -2,8 +2,11 @@ mod cargo_build;
 mod dap;
 mod debug;
 mod editor;
+mod keymap;
 mod lsp;
+mod markdown;
 mod palette;
+mod prefs;
 mod profile;
 mod project;
 mod search;
@@ -157,6 +160,19 @@ fn chord(ctx: &egui::Context, ctrl: bool, shift: bool, alt: bool, k: Key) -> boo
     })
 }
 
+#[derive(Clone, Copy)]
+enum TabAct {
+    Close,
+    CloseOthers,
+    CloseRight,
+    CloseSaved,
+    CloseAll,
+    CopyPath,
+    CopyRelPath,
+    OpenContaining,
+    Preview,
+}
+
 enum ExOp {
     New { dir: PathBuf, folder: bool },
     Rename(PathBuf),
@@ -260,6 +276,8 @@ struct Buffer {
     disk: Option<DiskStamp>,
     /// Changed on disk while the buffer had unsaved edits: ask before doing anything.
     conflict: bool,
+    /// Markdown preview shown beside the editor.
+    md: Option<markdown::Preview>,
 }
 
 type DiskStamp = (std::time::SystemTime, u64);
@@ -286,6 +304,10 @@ struct App {
     ex: Option<ExDialog>,
     settings: Settings,
     show_settings: bool,
+    keymap: keymap::Keymap,
+    prefs: prefs::Prefs,
+    /// editor / markdown preview split (fraction of the width given to the editor)
+    md_split: f32,
     session_saved: Instant,
     last_title: String,
     show_term: bool,
@@ -357,6 +379,13 @@ impl App {
             git: Git::new(),
             ex: None,
             show_settings: false,
+            keymap: {
+                let k = keymap::Keymap::load();
+                k.publish();
+                k
+            },
+            prefs: prefs::Prefs::new(),
+            md_split: 0.5,
             session_saved: Instant::now(),
             last_title: String::new(),
             inlay_hints: settings.inlay_hints,
@@ -537,7 +566,7 @@ impl App {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-                self.buffers.push(Buffer { path: path.into(), editor: Editor::new(&text, &ext), disk: disk_stamp(path), conflict: false });
+                self.buffers.push(Buffer { path: path.into(), editor: Editor::new(&text, &ext), disk: disk_stamp(path), conflict: false, md: None });
                 let i = self.buffers.len() - 1;
                 self.lsp_open(i);
                 Some(i)
@@ -599,6 +628,66 @@ impl App {
             l.notify("textDocument/didClose", json!({"textDocument": {"uri": path_to_uri(&b.path)}}));
         }
         self.active = self.active.min(self.buffers.len().saturating_sub(1));
+    }
+
+    /// Right-click menu of an editor tab. Bulk closes keep tabs with unsaved edits.
+    fn tab_action(&mut self, a: TabAct, i: usize) {
+        let Some(path) = self.buffers.get(i).map(|b| b.path.clone()) else { return };
+        let close_where = |app: &mut Self, keep: &dyn Fn(usize, &Buffer) -> bool| {
+            let mut kept_dirty = 0;
+            for j in (0..app.buffers.len()).rev() {
+                if keep(j, &app.buffers[j]) {
+                    continue;
+                }
+                if app.buffers[j].editor.is_dirty() {
+                    kept_dirty += 1;
+                } else {
+                    app.close_buffer(j);
+                }
+            }
+            if kept_dirty > 0 {
+                app.status = format!("kept {kept_dirty} tab(s) with unsaved changes");
+            }
+            app.active = app.buffers.iter().position(|b| b.path == path).unwrap_or(app.active.min(app.buffers.len().saturating_sub(1)));
+        };
+        match a {
+            TabAct::Close => self.close_buffer(i),
+            TabAct::CloseOthers => close_where(self, &|j, _| j == i),
+            TabAct::CloseRight => close_where(self, &|j, _| j <= i),
+            TabAct::CloseSaved => close_where(self, &|_, b| b.editor.is_dirty()),
+            TabAct::CloseAll => close_where(self, &|_, _| false),
+            TabAct::CopyPath => self.ctx.copy_text(path.display().to_string()),
+            TabAct::CopyRelPath => self.ctx.copy_text(path.strip_prefix(&self.root).unwrap_or(&path).display().to_string()),
+            TabAct::OpenContaining => {
+                if let Some(dir) = path.parent() {
+                    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                    let _ = std::process::Command::new(opener).arg(dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                }
+            }
+            TabAct::Preview => {
+                self.active = i;
+                self.run_cmd(Cmd::MarkdownPreview);
+            }
+        }
+    }
+
+    /// A link clicked in the Markdown preview: web links go to the browser, file links open here.
+    fn open_link(&mut self, url: &str) {
+        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+            self.ctx.open_url(egui::OpenUrl::new_tab(url));
+            return;
+        }
+        let file = url.split('#').next().unwrap_or("");
+        if file.is_empty() {
+            return; // in-page anchor
+        }
+        let base = self.buffers.get(self.active).and_then(|b| b.path.parent().map(Path::to_path_buf)).unwrap_or_else(|| self.root.clone());
+        let p = if Path::new(file).is_absolute() { PathBuf::from(file) } else { base.join(file) };
+        if p.is_file() {
+            self.open(&p);
+        } else {
+            self.status = format!("link target not found: {}", p.display());
+        }
     }
 
     // ---------- LSP plumbing ----------
@@ -1127,6 +1216,23 @@ impl App {
                 self.apply_settings();
             }
             Cmd::Settings => self.show_settings = !self.show_settings,
+            Cmd::KeyBindings | Cmd::CheckDependencies | Cmd::About => {
+                self.show_settings = true;
+                self.prefs.tab = match cmd {
+                    Cmd::KeyBindings => prefs::Tab::Keys,
+                    Cmd::CheckDependencies => prefs::Tab::Deps,
+                    _ => prefs::Tab::About,
+                };
+            }
+            Cmd::MarkdownPreview => {
+                if let Some(b) = self.buffers.get_mut(self.active) {
+                    if markdown::is_markdown(&b.editor.ext) {
+                        b.md = if b.md.is_some() { None } else { Some(markdown::Preview::default()) };
+                    } else {
+                        self.status = "Preview is available for Markdown files".into();
+                    }
+                }
+            }
             Cmd::OpenFolder => {
                 if let Some(p) = rfd::FileDialog::new().set_directory(&self.root).pick_folder() {
                     self.open_folder(p);
@@ -2177,29 +2283,55 @@ impl App {
     fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
         let before = (self.settings.kind, self.settings.font, self.settings.inlay_hints, self.settings.native_titlebar);
+        let mut keys_changed = false;
         egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            egui::Grid::new("settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                ui.label("Theme");
-                ui.horizontal(|ui| {
-                    for k in theme::Kind::ALL {
-                        ui.selectable_value(&mut self.settings.kind, k, k.label());
-                    }
-                });
-                ui.end_row();
-                ui.label("Font size");
-                ui.add(egui::Slider::new(&mut self.settings.font, 8.0..=32.0).step_by(1.0));
-                ui.end_row();
-                ui.label("Inlay hints");
-                ui.checkbox(&mut self.settings.inlay_hints, "");
-                ui.end_row();
-                ui.label("Native title bar");
-                ui.checkbox(&mut self.settings.native_titlebar, "").on_hover_text("Use the desktop's title bar instead of rusted's built-in one");
-                ui.end_row();
+            ui.set_width(640.0);
+            ui.horizontal(|ui| {
+                for (t, name) in prefs::Tab::ALL {
+                    ui.selectable_value(&mut self.prefs.tab, t, name);
+                }
             });
-            ui.add_space(6.0);
-            ui.label(RichText::new("Saved to ~/.config/rusted/settings.json").weak().small());
+            ui.separator();
+            match self.prefs.tab {
+                prefs::Tab::General => {
+                    egui::Grid::new("settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                        ui.label("Theme");
+                        ui.horizontal(|ui| {
+                            for k in theme::Kind::ALL {
+                                ui.selectable_value(&mut self.settings.kind, k, k.label());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Font size");
+                        ui.add(egui::Slider::new(&mut self.settings.font, 8.0..=32.0).step_by(1.0));
+                        ui.end_row();
+                        ui.label("Inlay hints");
+                        ui.checkbox(&mut self.settings.inlay_hints, "");
+                        ui.end_row();
+                        ui.label("Native title bar");
+                        ui.checkbox(&mut self.settings.native_titlebar, "").on_hover_text("Use the desktop's title bar instead of rusted's built-in one");
+                        ui.end_row();
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Saved to ~/.config/rusted/settings.json").weak().small());
+                }
+                prefs::Tab::Keys => keys_changed = self.prefs.keys_ui(ui, &mut self.keymap),
+                prefs::Tab::Deps => self.prefs.deps_ui(ui, ctx),
+                prefs::Tab::About => prefs::about_ui(ui),
+            }
         });
         self.show_settings = open;
+        if keys_changed {
+            self.keymap.save();
+            self.keymap.publish();
+        }
+        if let Some(cmd) = self.prefs.run.take() {
+            if self.terms.is_empty() {
+                self.new_terminal(ctx);
+            }
+            self.bottom = Bottom::Terminal;
+            self.run_in_terminal(&cmd);
+        }
         if before.3 != self.settings.native_titlebar {
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(self.settings.native_titlebar));
         }
@@ -2216,51 +2348,18 @@ impl eframe::App for App {
         // ---- keyboard: VS Code style chords (most specific first) ----
         let term_focused = self.show_term && self.bottom == Bottom::Terminal && self.terms.get(self.term_active).is_some_and(|t| t.focused);
         let mut cmds: Vec<Cmd> = vec![];
-        let mut chords: Vec<(bool, bool, bool, Key, Cmd)> = vec![
-            (true, true, false, Key::P, Cmd::CommandPalette),
-            (false, false, false, Key::F1, Cmd::CommandPalette),
-            (true, true, false, Key::F, Cmd::FindInFiles),
-            (true, true, false, Key::O, Cmd::GoToSymbolInFile),
-            (true, true, false, Key::M, Cmd::ToggleProblems),
-            (true, true, false, Key::R, Cmd::Refactor),
-            (false, true, false, Key::F12, Cmd::FindReferences),
-            (true, false, false, Key::F12, Cmd::GoToImplementation),
-            (true, true, false, Key::F5, Cmd::ProfileAtCursor),
-            (false, false, false, Key::F5, Cmd::DebugStart),
-            (false, true, false, Key::F5, Cmd::DebugStop),
-            (true, false, false, Key::F5, Cmd::RunAtCursor),
-            (false, false, false, Key::F9, Cmd::ToggleBreakpoint),
-            (false, true, false, Key::F9, Cmd::DebugAtCursor),
-            (false, false, false, Key::F10, Cmd::DebugStepOver),
-            (false, true, false, Key::F10, Cmd::RunAtCursor),
-            (false, false, false, Key::F11, Cmd::DebugStepIn),
-            (false, true, false, Key::F11, Cmd::DebugStepOut),
-            (true, true, false, Key::F12, Cmd::GoToTypeDefinition),
-            (true, false, false, Key::P, Cmd::QuickOpen),
-            (true, false, false, Key::T, Cmd::GoToAnything),
-            (true, true, false, Key::Backtick, Cmd::NewTerminal),
-            (true, false, false, Key::Backtick, Cmd::ToggleTerminal),
-            (true, false, false, Key::Equals, Cmd::FontBigger),
-            (true, false, false, Key::Minus, Cmd::FontSmaller),
-            (true, false, false, Key::Comma, Cmd::Settings),
-            (true, false, false, Key::S, Cmd::Save),
-            (true, false, false, Key::W, Cmd::CloseTab),
-            (false, false, false, Key::F2, Cmd::Rename),
-            (true, false, false, Key::Period, Cmd::QuickFix),
-        ];
-        if !term_focused {
-            chords.extend([
-                (true, false, false, Key::G, Cmd::GoToLine),
-                (true, false, false, Key::F, Cmd::FindInFile),
-                (true, false, false, Key::H, Cmd::ReplaceInFile),
-                (true, false, false, Key::B, Cmd::ToggleSidebar),
-                (true, false, false, Key::J, Cmd::ToggleTerminal),
-                (false, true, true, Key::F, Cmd::FormatDocument),
-            ]);
+        if self.prefs.capture_key(&ctx, &mut self.keymap) {
+            self.keymap.save();
+            self.keymap.publish();
         }
-        for (c, sh, al, k, cmd) in chords {
-            if chord(&ctx, c, sh, al, k) {
-                cmds.push(cmd);
+        if !self.prefs.recording() {
+            for (k, cmd) in self.keymap.chords() {
+                if term_focused && k.yields_to_terminal(cmd) {
+                    continue; // Ctrl+F, Ctrl+B, ... belong to the shell
+                }
+                if chord(&ctx, k.ctrl, k.shift, k.alt, k.key) {
+                    cmds.push(cmd);
+                }
             }
         }
         // Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+PageDown / Ctrl+PageUp: cycle tabs
@@ -2467,6 +2566,7 @@ impl eframe::App for App {
                 ui.visuals_mut().override_text_color = Some(th.term_fg);
                 ui.visuals_mut().widgets.hovered.weak_bg_fill = th.term_fg.gamma_multiply(0.12);
                 let (mut close, mut add) = (None, false);
+                let mut term_cmd = None;
                 ui.horizontal(|ui| {
                     for i in 0..self.terms.len() {
                         if ui.selectable_label(self.bottom == Bottom::Terminal && i == self.term_active, if self.terms.len() == 1 { "⌨ Terminal".to_string() } else { format!("⌨ Terminal {}", i + 1) }).clicked() {
@@ -2492,6 +2592,9 @@ impl eframe::App for App {
                     test_actions = self.tests.ui(ui, &root);
                 } else if let Some(t) = self.terms.get_mut(self.term_active) {
                     t.ui(ui, &mut self.focus_term);
+                    if let Some(c) = t.menu_action.take() {
+                        term_cmd = Some(c);
+                    }
                 }
                 for a in test_actions {
                     match a {
@@ -2514,6 +2617,9 @@ impl eframe::App for App {
                 }
                 if add {
                     self.new_terminal(&ctx);
+                }
+                if let Some(c) = term_cmd {
+                    self.run_cmd(c);
                 }
             });
         }
@@ -2629,8 +2735,10 @@ impl eframe::App for App {
             }
         }
 
+        let (mut menu_cmd, mut md_link) = (None, None);
         egui::CentralPanel::default().frame(card(2, 4)).show(ui, |ui| {
             let mut close = None;
+            let mut tab_act: Option<(TabAct, usize)> = None;
             egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (i, b) in self.buffers.iter().enumerate() {
@@ -2642,6 +2750,27 @@ impl eframe::App for App {
                         if r.middle_clicked() {
                             close = Some(i);
                         }
+                        r.context_menu(|ui| {
+                            ui.set_min_width(200.0);
+                            let mut act = |ui: &mut egui::Ui, a: TabAct, text: &str, keys: &str| {
+                                if ui.add(egui::Button::new(text).shortcut_text(keys)).clicked() {
+                                    tab_act = Some((a, i));
+                                }
+                            };
+                            act(ui, TabAct::Close, "Close", &keymap::label(Cmd::CloseTab));
+                            act(ui, TabAct::CloseOthers, "Close Others", "");
+                            act(ui, TabAct::CloseRight, "Close to the Right", "");
+                            act(ui, TabAct::CloseSaved, "Close Saved", "");
+                            act(ui, TabAct::CloseAll, "Close All", "");
+                            ui.separator();
+                            act(ui, TabAct::CopyPath, "Copy Path", "");
+                            act(ui, TabAct::CopyRelPath, "Copy Relative Path", "");
+                            act(ui, TabAct::OpenContaining, "Open Containing Folder", "");
+                            if markdown::is_markdown(&b.editor.ext) {
+                                ui.separator();
+                                act(ui, TabAct::Preview, if b.md.is_some() { "Close Preview" } else { "Open Preview" }, &keymap::label(Cmd::MarkdownPreview));
+                            }
+                        });
                         if active && self.focus_editor {
                             r.scroll_to_me(None);
                         }
@@ -2655,6 +2784,10 @@ impl eframe::App for App {
             if let Some(i) = close {
                 self.close_buffer(i);
             }
+            if let Some((a, i)) = tab_act {
+                self.tab_action(a, i);
+            }
+            let mut toggle_preview = false;
             if let Some(b) = self.buffers.get(self.active) {
                 let rel = b.path.strip_prefix(&self.root).unwrap_or(&b.path).to_path_buf();
                 let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
@@ -2667,7 +2800,17 @@ impl eframe::App for App {
                         }
                         ui.label(RichText::new(part).color(if last { th.fg } else { th.weak }).small());
                     }
+                    if markdown::is_markdown(&b.editor.ext) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (icon, tip) = if b.md.is_some() { ("✕ Close Preview", "Close the Markdown preview") } else { ("👁 Open Preview", "Show the rendered Markdown beside the editor") };
+                            let keys = keymap::label(Cmd::MarkdownPreview);
+                            toggle_preview = ui.small_button(icon).on_hover_text(if keys.is_empty() { tip.to_string() } else { format!("{tip} ({keys})") }).clicked();
+                        });
+                    }
                 });
+            }
+            if toggle_preview {
+                self.run_cmd(Cmd::MarkdownPreview);
             }
             ui.add_space(2.0);
             if self.buffers.get(self.active).is_some_and(|b| b.conflict) {
@@ -2713,8 +2856,42 @@ impl eframe::App for App {
             };
             let focus = std::mem::take(&mut self.focus_editor);
             let path = b.path.to_string_lossy().into_owned();
-            b.editor.ui(ui, &path, focus);
+            let Buffer { editor, md, .. } = b;
+            match md {
+                None => editor.ui(ui, &path, focus),
+                Some(md) => {
+                    // editor | draggable splitter | rendered preview
+                    let full = ui.available_rect_before_wrap();
+                    let x = (full.min.x + full.width() * self.md_split).round();
+                    let split = egui::Rect::from_x_y_ranges(x - 3.0..=x + 3.0, full.y_range());
+                    let sr = ui.interact(split, egui::Id::unique("md_split"), egui::Sense::drag());
+                    if sr.dragged() {
+                        if let Some(p) = sr.interact_pointer_pos() {
+                            self.md_split = ((p.x - full.min.x) / full.width()).clamp(0.15, 0.85);
+                        }
+                    }
+                    if sr.hovered() || sr.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    let left = egui::Rect::from_min_max(full.min, egui::pos2(x - 3.0, full.max.y));
+                    let right = egui::Rect::from_min_max(egui::pos2(x + 3.0, full.min.y), full.max);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| editor.ui(ui, &path, focus));
+                    let line = if sr.hovered() || sr.dragged() { th.accent } else { th.border };
+                    ui.painter().vline(x, full.y_range(), egui::Stroke::new(1.0, line));
+                    let version = editor.version;
+                    let rope = &editor.rope;
+                    md_link = ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| md.ui(ui, &path, version, || rope.to_string())).inner;
+                    ui.advance_cursor_after_rect(full);
+                }
+            }
+            menu_cmd = editor.menu_cmd.take();
         });
+        if let Some(c) = menu_cmd {
+            self.run_cmd(c);
+        }
+        if let Some(url) = md_link {
+            self.open_link(&url);
+        }
         for i in 0..self.buffers.len() {
             self.lsp_sync(i);
         }

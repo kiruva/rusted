@@ -55,6 +55,8 @@ pub struct Terminal {
     pub focused: bool,
     /// Sub-line scroll distance carried between frames (smooth scrolling sends a few px at a time).
     scroll_acc: f32,
+    /// A command picked from the right-click menu that the app should run (new / kill terminal).
+    pub menu_action: Option<crate::palette::Cmd>,
 }
 
 impl Terminal {
@@ -78,7 +80,7 @@ impl Terminal {
         let sender = el.channel();
         *shared.lock().unwrap() = Some(sender.clone());
         el.spawn();
-        Ok(Self { term, sender, cols, lines, focused: false, scroll_acc: 0.0 })
+        Ok(Self { term, sender, cols, lines, focused: false, scroll_acc: 0.0, menu_action: None })
     }
 
     pub fn write(&self, s: &str) {
@@ -130,6 +132,10 @@ impl Terminal {
             self.handle_scroll(ui, ch);
         }
         self.handle_mouse(ui, &resp, rect, cw, ch);
+        if resp.secondary_clicked() {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        resp.context_menu(|ui| self.context_menu(ui));
 
         let painter = ui.painter_at(rect);
         let tb = crate::theme::theme().term_bg;
@@ -243,6 +249,43 @@ impl Terminal {
         }
     }
 
+    fn context_menu(&mut self, ui: &mut egui::Ui) {
+        let has_sel = self.term.lock().selection.as_ref().is_some_and(|s| !s.is_empty());
+        if ui.add_enabled(has_sel, egui::Button::new("Copy").shortcut_text("Ctrl+Shift+C")).clicked() {
+            self.copy_selection(ui);
+            ui.close();
+        }
+        if ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+Shift+V")).clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ui.close();
+        }
+        if ui.button("Select All").clicked() {
+            let mut term = self.term.lock();
+            let (top, bottom) = (term.topmost_line(), term.bottommost_line());
+            let last = term.last_column();
+            let mut sel = Selection::new(SelectionType::Simple, Point::new(top, Column(0)), Side::Left);
+            sel.update(Point::new(bottom, last), Side::Right);
+            term.selection = Some(sel);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Clear").on_hover_text("Clear the screen and scrollback").clicked() {
+            self.term.lock().grid_mut().clear_history();
+            self.before_typing();
+            self.write("\x0c");
+            ui.close();
+        }
+        ui.separator();
+        if ui.add(egui::Button::new("New Terminal").shortcut_text(crate::keymap::label(crate::palette::Cmd::NewTerminal))).clicked() {
+            self.menu_action = Some(crate::palette::Cmd::NewTerminal);
+            ui.close();
+        }
+        if ui.button("Kill Terminal").clicked() {
+            self.menu_action = Some(crate::palette::Cmd::CloseTerminal);
+            ui.close();
+        }
+    }
+
     /// Copy the selection; `false` if nothing is selected.
     fn copy_selection(&self, ui: &egui::Ui) -> bool {
         let mut term = self.term.lock();
@@ -290,6 +333,9 @@ impl Terminal {
                 }
                 egui::Event::Key { key: Key::C, pressed: true, modifiers, .. } if modifiers.ctrl && modifiers.shift => {
                     self.copy_selection(ui);
+                }
+                egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.ctrl && modifiers.shift => {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 }
                 egui::Event::Key { key, pressed: true, modifiers, .. } => {
                     if let Some(s) = key_bytes(key, modifiers, app_cursor) {

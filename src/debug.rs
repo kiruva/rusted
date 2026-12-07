@@ -140,7 +140,7 @@ fn find_adapter() -> (Adapter, String) {
     (Adapter::Gdb, "gdb".into())
 }
 
-fn find_lldb_dap() -> Option<String> {
+pub(crate) fn find_lldb_dap() -> Option<String> {
     let usable = |p: &str| std::process::Command::new(p).arg("--help").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok();
     if let Ok(p) = std::env::var("RUSTED_LLDB_DAP") {
         if usable(&p) {

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Cmd {
     Cargo(&'static str),
     QuickOpen,
@@ -66,68 +66,76 @@ pub enum Cmd {
     FontBigger,
     FontSmaller,
     Settings,
+    MarkdownPreview,
+    About,
+    KeyBindings,
+    CheckDependencies,
 }
 
-pub const COMMANDS: &[(Cmd, &str, &str)] = &[
-    (Cmd::QuickOpen, "Go to File…", "Ctrl+P"),
-    (Cmd::GoToAnything, "Go to File or Symbol…", "Ctrl+T"),
-    (Cmd::GoToSymbolInFile, "Go to Symbol in File…", "Ctrl+Shift+O"),
-    (Cmd::GoToLine, "Go to Line…", "Ctrl+G"),
-    (Cmd::GotoDefinition, "Go to Definition", "F12"),
-    (Cmd::FindReferences, "Find All References", "Shift+F12"),
-    (Cmd::GoToImplementation, "Go to Implementation", "Ctrl+F12"),
-    (Cmd::GoToTypeDefinition, "Go to Type Definition", "Ctrl+Shift+F12"),
-    (Cmd::FoldRegion, "Fold", "Ctrl+Shift+["),
-    (Cmd::UnfoldRegion, "Unfold", "Ctrl+Shift+]"),
-    (Cmd::FoldAll, "Fold All", ""),
-    (Cmd::UnfoldAll, "Unfold All", ""),
-    (Cmd::ToggleInlayHints, "Toggle Inlay Hints", ""),
-    (Cmd::RunAtCursor, "Run (test / main at cursor)", "Shift+F10"),
-    (Cmd::ProfileAtCursor, "Profile CPU (test / main at cursor)", "Ctrl+Shift+F5"),
-    (Cmd::ToggleProfilePanel, "Toggle Profile Panel", ""),
-    (Cmd::DebugStart, "Start / Continue Debugging", "F5"),
-    (Cmd::DebugAtCursor, "Debug (test / main at cursor)", "Shift+F9"),
-    (Cmd::DebugStop, "Stop Debugging", "Shift+F5"),
-    (Cmd::DebugStepOver, "Step Over", "F10"),
-    (Cmd::DebugStepIn, "Step Into", "F11"),
-    (Cmd::DebugStepOut, "Step Out", "Shift+F11"),
-    (Cmd::ToggleBreakpoint, "Toggle Breakpoint", "F9"),
-    (Cmd::ToggleDebugPanel, "Toggle Debug Panel", ""),
-    (Cmd::FindInFile, "Find", "Ctrl+F"),
-    (Cmd::ReplaceInFile, "Replace", "Ctrl+H"),
-    (Cmd::FindInFiles, "Find in Files", "Ctrl+Shift+F"),
-    (Cmd::Rename, "Rename Symbol", "F2"),
-    (Cmd::QuickFix, "Quick Fix / Code Actions…", "Ctrl+."),
-    (Cmd::Refactor, "Refactor…", "Ctrl+Shift+R"),
-    (Cmd::FormatDocument, "Format Document", "Shift+Alt+F"),
-    (Cmd::Save, "Save", "Ctrl+S"),
-    (Cmd::SaveAll, "Save All", ""),
-    (Cmd::CloseTab, "Close Tab", "Ctrl+W"),
-    (Cmd::ToggleTerminal, "Toggle Terminal", "Ctrl+`"),
-    (Cmd::ToggleTests, "Toggle Tests Panel", ""),
-    (Cmd::RunTests, "Tests: Run All", ""),
-    (Cmd::RerunFailedTests, "Tests: Rerun Failed", ""),
-    (Cmd::ToggleProblems, "Toggle Problems", "Ctrl+Shift+M"),
-    (Cmd::ToggleSidebar, "Toggle Sidebar", "Ctrl+B"),
-    (Cmd::Cargo("run"), "Cargo: Run", ""),
-    (Cmd::Cargo("build"), "Cargo: Build", ""),
-    (Cmd::Cargo("check"), "Cargo: Check", ""),
-    (Cmd::Cargo("test"), "Cargo: Test", ""),
-    (Cmd::Cargo("clippy"), "Cargo: Clippy", ""),
-    (Cmd::Cargo("fmt"), "Cargo: Fmt", ""),
-    (Cmd::Cargo("doc --open"), "Cargo: Doc (open)", ""),
-    (Cmd::RestartRustAnalyzer, "Restart rust-analyzer", ""),
-    (Cmd::OpenFolder, "Open Folder…", ""),
-    (Cmd::NewTerminal, "Terminal: New", "Ctrl+Shift+`"),
-    (Cmd::CloseTerminal, "Terminal: Close Current", ""),
-    (Cmd::NextTerminal, "Terminal: Next", ""),
-    (Cmd::NewFile, "Explorer: New File…", ""),
-    (Cmd::NewFolder, "Explorer: New Folder…", ""),
-    (Cmd::ToggleTheme, "Theme: Next (Nord / Tokyo Night / Light)", ""),
-    (Cmd::FontBigger, "Font: Increase Size", "Ctrl+="),
-    (Cmd::FontSmaller, "Font: Decrease Size", "Ctrl+-"),
-    (Cmd::Settings, "Open Settings", "Ctrl+,"),
-    (Cmd::CommandPalette, "Show All Commands", "Ctrl+Shift+P"),
+pub const COMMANDS: &[(Cmd, &str)] = &[
+    (Cmd::QuickOpen, "Go to File…"),
+    (Cmd::GoToAnything, "Go to File or Symbol…"),
+    (Cmd::GoToSymbolInFile, "Go to Symbol in File…"),
+    (Cmd::GoToLine, "Go to Line…"),
+    (Cmd::GotoDefinition, "Go to Definition"),
+    (Cmd::FindReferences, "Find All References"),
+    (Cmd::GoToImplementation, "Go to Implementation"),
+    (Cmd::GoToTypeDefinition, "Go to Type Definition"),
+    (Cmd::FoldRegion, "Fold"),
+    (Cmd::UnfoldRegion, "Unfold"),
+    (Cmd::FoldAll, "Fold All"),
+    (Cmd::UnfoldAll, "Unfold All"),
+    (Cmd::ToggleInlayHints, "Toggle Inlay Hints"),
+    (Cmd::RunAtCursor, "Run (test / main at cursor)"),
+    (Cmd::ProfileAtCursor, "Profile CPU (test / main at cursor)"),
+    (Cmd::ToggleProfilePanel, "Toggle Profile Panel"),
+    (Cmd::DebugStart, "Start / Continue Debugging"),
+    (Cmd::DebugAtCursor, "Debug (test / main at cursor)"),
+    (Cmd::DebugStop, "Stop Debugging"),
+    (Cmd::DebugStepOver, "Step Over"),
+    (Cmd::DebugStepIn, "Step Into"),
+    (Cmd::DebugStepOut, "Step Out"),
+    (Cmd::ToggleBreakpoint, "Toggle Breakpoint"),
+    (Cmd::ToggleDebugPanel, "Toggle Debug Panel"),
+    (Cmd::FindInFile, "Find"),
+    (Cmd::ReplaceInFile, "Replace"),
+    (Cmd::FindInFiles, "Find in Files"),
+    (Cmd::Rename, "Rename Symbol"),
+    (Cmd::QuickFix, "Quick Fix / Code Actions…"),
+    (Cmd::Refactor, "Refactor…"),
+    (Cmd::FormatDocument, "Format Document"),
+    (Cmd::Save, "Save"),
+    (Cmd::SaveAll, "Save All"),
+    (Cmd::CloseTab, "Close Tab"),
+    (Cmd::ToggleTerminal, "Toggle Terminal"),
+    (Cmd::ToggleTests, "Toggle Tests Panel"),
+    (Cmd::RunTests, "Tests: Run All"),
+    (Cmd::RerunFailedTests, "Tests: Rerun Failed"),
+    (Cmd::ToggleProblems, "Toggle Problems"),
+    (Cmd::ToggleSidebar, "Toggle Sidebar"),
+    (Cmd::Cargo("run"), "Cargo: Run"),
+    (Cmd::Cargo("build"), "Cargo: Build"),
+    (Cmd::Cargo("check"), "Cargo: Check"),
+    (Cmd::Cargo("test"), "Cargo: Test"),
+    (Cmd::Cargo("clippy"), "Cargo: Clippy"),
+    (Cmd::Cargo("fmt"), "Cargo: Fmt"),
+    (Cmd::Cargo("doc --open"), "Cargo: Doc (open)"),
+    (Cmd::RestartRustAnalyzer, "Restart rust-analyzer"),
+    (Cmd::OpenFolder, "Open Folder…"),
+    (Cmd::NewTerminal, "Terminal: New"),
+    (Cmd::CloseTerminal, "Terminal: Close Current"),
+    (Cmd::NextTerminal, "Terminal: Next"),
+    (Cmd::NewFile, "Explorer: New File…"),
+    (Cmd::NewFolder, "Explorer: New Folder…"),
+    (Cmd::ToggleTheme, "Theme: Next (Nord / Tokyo Night / Light)"),
+    (Cmd::FontBigger, "Font: Increase Size"),
+    (Cmd::FontSmaller, "Font: Decrease Size"),
+    (Cmd::Settings, "Open Settings"),
+    (Cmd::MarkdownPreview, "Markdown: Toggle Preview"),
+    (Cmd::KeyBindings, "Preferences: Keyboard Shortcuts"),
+    (Cmd::CheckDependencies, "Preferences: Check Dependencies"),
+    (Cmd::About, "Help: About rusted"),
+    (Cmd::CommandPalette, "Show All Commands"),
 ];
 
 pub enum Outcome {
@@ -142,7 +150,7 @@ pub enum Outcome {
 enum Item {
     File { abs: PathBuf, rel: String },
     Symbol(Symbol),
-    Command(Cmd, &'static str, &'static str),
+    Command(Cmd, &'static str),
 }
 
 pub struct Palette {
@@ -254,9 +262,9 @@ impl Palette {
         let input = self.input.clone();
         if let Some(q) = input.strip_prefix('>') {
             let q = q.trim();
-            for &(c, t, k) in COMMANDS {
+            for &(c, t) in COMMANDS {
                 if let Some(s) = fuzzy(q, t) {
-                    out.push((s, Item::Command(c, t, k)));
+                    out.push((s, Item::Command(c, t)));
                 }
             }
         } else if input.starts_with(':') {
@@ -398,10 +406,10 @@ impl Palette {
                                         ui.label(RichText::new(format!("{file}:{}", s.line + 1)).weak().small());
                                     });
                                 }
-                                Item::Command(_, title, keys) => {
+                                Item::Command(c, title) => {
                                     hit |= ui.selectable_label(sel, *title).clicked();
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(RichText::new(*keys).weak().small().color(crate::theme::tk(0x9a, 0xa5, 0xce)));
+                                        ui.label(RichText::new(crate::keymap::label(*c)).weak().small().color(crate::theme::tk(0x9a, 0xa5, 0xce)));
                                     });
                                 }
                             }
