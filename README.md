@@ -42,6 +42,12 @@ cargo build --release
 ./target/release/rusted path/to/project
 ```
 
+Want in app launcher, with icon? Linux:
+
+```sh
+scripts/install-desktop.sh
+```
+
 ## Keys
 
 | Key | Do |

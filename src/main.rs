@@ -3014,6 +3014,9 @@ impl eframe::App for App {
     }
 }
 
+/// App icon (source: assets/rusted.svg). Wayland ignores it and uses the .desktop file's icon instead.
+pub const ICON_PNG: &[u8] = include_bytes!("../assets/rusted-256.png");
+
 fn main() -> eframe::Result {
     eframe::run_native(
         "rusted",
@@ -3022,6 +3025,7 @@ fn main() -> eframe::Result {
                 .with_inner_size([1280.0, 800.0])
                 .with_min_inner_size([480.0, 300.0])
                 .with_app_id("rusted")
+                .with_icon(eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default())
                 .with_decorations(theme::Settings::load().native_titlebar),
             ..Default::default()
         },

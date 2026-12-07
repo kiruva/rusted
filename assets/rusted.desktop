@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=rusted
+GenericName=Rust IDE
+Comment=Small, fast Rust IDE
+Exec=rusted %f
+Icon=rusted
+Terminal=false
+Categories=Development;IDE;TextEditor;
+Keywords=rust;cargo;code;editor;ide;
+StartupWMClass=rusted

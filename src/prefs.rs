@@ -410,7 +410,15 @@ pub fn about_ui(ui: &mut egui::Ui) {
     let os = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     ui.vertical_centered(|ui| {
         ui.add_space(6.0);
-        ui.label(RichText::new("🦀").size(40.0));
+        let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(egui::Id::unique("about_icon")));
+        let tex = tex.unwrap_or_else(|| {
+            let icon = eframe::icon_data::from_png_bytes(crate::ICON_PNG).unwrap_or_default();
+            let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+            let t = ui.ctx().load_texture("about_icon", img, egui::TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("about_icon"), t.clone()));
+            t
+        });
+        ui.add(egui::Image::new((tex.id(), egui::vec2(88.0, 88.0))));
         ui.label(RichText::new("rusted").size(26.0).strong().color(th.accent));
         ui.label(RichText::new("A Rust IDE that feels at home").weak());
         ui.add_space(8.0);
