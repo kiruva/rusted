@@ -212,7 +212,17 @@ static LABELS: RwLock<Option<HashMap<Cmd, String>>> = RwLock::new(None);
 
 /// The current shortcut(s) of a command as shown to the user ("" when unbound).
 pub fn label(c: Cmd) -> String {
-    LABELS.read().unwrap().as_ref().and_then(|m| m.get(&c).cloned()).unwrap_or_default()
+    let fixed = match c {
+        Cmd::Undo => "Ctrl+Z",
+        Cmd::Redo => "Ctrl+Y",
+        Cmd::Cut => "Ctrl+X",
+        Cmd::Copy => "Ctrl+C",
+        Cmd::Paste => "Ctrl+V",
+        Cmd::SelectAll => "Ctrl+A",
+        Cmd::ToggleComment => "Ctrl+/",
+        _ => return LABELS.read().unwrap().as_ref().and_then(|m| m.get(&c).cloned()).unwrap_or_default(),
+    };
+    if cfg!(target_os = "macos") { fixed.replace("Ctrl+", "Cmd+") } else { fixed.to_string() }
 }
 
 #[cfg(test)]

@@ -57,6 +57,7 @@ pub enum Cmd {
     ToggleDebugPanel,
     RestartRustAnalyzer,
     OpenFolder,
+    CloseFolder,
     NewTerminal,
     CloseTerminal,
     NextTerminal,
@@ -67,6 +68,16 @@ pub enum Cmd {
     FontSmaller,
     Settings,
     MarkdownPreview,
+    // menu-only: the text view owns their keys
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    ToggleComment,
+    ShowExplorer,
+    Quit,
     About,
     KeyBindings,
     CheckDependencies,
@@ -122,6 +133,7 @@ pub const COMMANDS: &[(Cmd, &str)] = &[
     (Cmd::Cargo("doc --open"), "Cargo: Doc (open)"),
     (Cmd::RestartRustAnalyzer, "Restart rust-analyzer"),
     (Cmd::OpenFolder, "Open Folder…"),
+    (Cmd::CloseFolder, "Close Folder"),
     (Cmd::NewTerminal, "Terminal: New"),
     (Cmd::CloseTerminal, "Terminal: Close Current"),
     (Cmd::NextTerminal, "Terminal: Next"),
@@ -154,6 +166,8 @@ enum Item {
 }
 
 pub struct Palette {
+    /// false while no folder is open: there are no project files to list
+    pub scan_enabled: bool,
     pub open: bool,
     /// Ctrl+T mode: plain input searches files *and* symbols.
     pub anything: bool,
@@ -175,6 +189,7 @@ pub struct Palette {
 impl Palette {
     pub fn new(root: &Path) -> Self {
         Self {
+            scan_enabled: true,
             open: false,
             anything: false,
             input: String::new(),
@@ -210,7 +225,8 @@ impl Palette {
         self.symbols.clear();
         self.sym_requested = None;
         self.doc_symbols_requested = false;
-        self.scan = Some(scan_files(&self.root, ctx));
+        self.files.retain(|_| self.scan_enabled);
+        self.scan = self.scan_enabled.then(|| scan_files(&self.root, ctx));
     }
 
     pub fn close(&mut self) {

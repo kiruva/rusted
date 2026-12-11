@@ -5,9 +5,9 @@ Want help? Good. Read short list.
 ## Start
 
 ```sh
-git clone git@github.com:kiruva/rusted.git
+git clone https://github.com/kiruva/rusted.git
 cd rusted
-cargo run -- path/to/project
+make run      # rusted on its own repo
 ```
 
 Need tools? Settings → Dependencies tell you what missing.
@@ -15,10 +15,12 @@ Need tools? Settings → Dependencies tell you what missing.
 ## Before PR
 
 ```sh
-cargo build
-cargo test
-cargo clippy
+make check
 ```
+
+Same as CI: build, test, clippy.
+
+Try real install too? `make install`, then `make uninstall`.
 
 All green? Open PR. CI run same on Linux and macOS.
 

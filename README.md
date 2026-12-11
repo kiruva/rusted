@@ -1,10 +1,25 @@
-# rusted 🦀
+<p align="center">
+  <img src="assets/rusted.svg" width="128" height="128" alt="rusted icon">
+</p>
 
-[![CI](https://github.com/kiruva/rusted/actions/workflows/ci.yml/badge.svg)](https://github.com/kiruva/rusted/actions/workflows/ci.yml)
+<h1 align="center">rusted</h1>
 
-Rust IDE. Small. Fast. Feel like home.
+<p align="center">
+  <a href="https://github.com/kiruva/rusted/actions/workflows/ci.yml"><img src="https://github.com/kiruva/rusted/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
 
-Built with egui. Talk to rust-analyzer. Debug with gdb.
+<p align="center">Rust IDE. Small. Fast. Feel like home.</p>
+
+Built with egui. Talk to rust-analyzer. Debug with gdb or lldb.
+
+> I'm a senior dev and have been coding something or other since before 2000. I'm also very picky about IDEs.
+> There was never a lack of options, they just didn't tick my boxes. So I built my own, with a lot of love for coding.
+>
+> From me to you: happy coding. I hope rusted becomes a long-lasting companion on your Rust adventures.
+>
+> Kim Ruben
+
+![rusted editing Advent of Code in Rust](docs/screenshots/hero.png)
 
 ## Can do
 
@@ -21,31 +36,83 @@ Built with egui. Talk to rust-analyzer. Debug with gdb.
 - Own title bar. No double bar.
 - Rebind keys.
 
+## Look
+
+**IntelliSense.** Type dot, see methods.
+
+![Completion popup](docs/screenshots/completion.png)
+
+**Debug.** Breakpoint, call stack, step.
+
+![Stopped at a breakpoint](docs/screenshots/debug.png)
+
+**Tests.** Whole project, one tree.
+
+![Tests panel](docs/screenshots/tests.png)
+
+**Markdown.** Preview side by side. Light theme too.
+
+![Markdown preview](docs/screenshots/markdown.png)
+
+**Commands.** All of them, one key.
+
+![Command palette](docs/screenshots/palette.png)
+
+**Dependencies.** Know what missing.
+
+![Dependencies check](docs/screenshots/deps.png)
+
 ## Need
+
+All:
 
 - Rust (via [rustup](https://rustup.rs))
 - `rust-analyzer`, `rust-src`, `rustfmt`, `clippy`
-- `gdb` 14+ with Python, for debug (macOS: `lldb-dap`)
-- C compiler, for profiler
 - `git`, for explorer colours
-
-Missing something? Settings → Dependencies tell you. Give install command too.
 
 ```sh
 rustup component add rust-analyzer rust-src rustfmt clippy
 ```
 
-## Build
+Linux:
+
+- C compiler (`gcc` or `clang`). Build need it, profiler too.
+- `gdb` 14+ with Python, for debug
+
+macOS:
+
+- Xcode Command Line Tools. Give compiler, `lldb-dap` for debug, `codesign` for install.
 
 ```sh
-cargo build --release
-./target/release/rusted path/to/project
+xcode-select --install
 ```
 
-Want in app launcher, with icon? Linux:
+No `lldb-dap` after? Update tools, or install full Xcode, or `brew install llvm`. rusted look in all three.
+
+Missing something? Settings → Dependencies tell you. Give install command too.
+
+## Build and install
 
 ```sh
-scripts/install-desktop.sh
+make install
+```
+
+Build release. Install for you only, no sudo.
+
+- Linux: `rusted` command in `~/.local/bin`, plus app launcher entry with icon.
+- macOS: `rusted.app` in `~/Applications` (Launchpad, Spotlight), plus `rusted` command in `~/.local/bin`.
+
+Not want? `make uninstall`. Settings stay.
+
+No `~/.local/bin` in PATH? Add it, or `make install PREFIX=/somewhere`.
+
+Then, like `code`:
+
+```sh
+rusted            # empty, open folder from inside
+rusted .          # this folder
+rusted ~/dev/aoc  # that folder
+rusted notes.md   # just this file
 ```
 
 ## Keys

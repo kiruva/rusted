@@ -162,6 +162,101 @@ pub fn load_session(root: &Path) -> Option<Session> {
     Some(Session { files, active: v["active"].as_u64().unwrap_or(0) as usize })
 }
 
+const RECENT: &str = "recent.json";
+
+/// Recently opened folders, newest first (only ones that still exist).
+pub fn recent_folders() -> Vec<PathBuf> {
+    let v = crate::theme::read_json(RECENT);
+    v.as_array().map_or(vec![], |a| a.iter().filter_map(|p| p.as_str().map(PathBuf::from)).filter(|p| p.is_dir()).collect())
+}
+
+pub fn add_recent_folder(p: &Path) {
+    let mut v = recent_folders();
+    v.retain(|x| x != p);
+    v.insert(0, p.to_path_buf());
+    v.truncate(10);
+    crate::theme::write_json(RECENT, &json!(v));
+}
+
+/// Where the program was started from: `rusted`, `rusted .`, `rusted <dir> [files]`, `rusted <file>...`.
+#[derive(Debug, Default, PartialEq)]
+pub struct Launch {
+    pub folder: Option<PathBuf>,
+    pub files: Vec<PathBuf>,
+}
+
+pub fn parse_launch(args: &[String], cwd: &Path) -> Launch {
+    let mut l = Launch::default();
+    for a in args.iter().filter(|a| !a.starts_with('-')) {
+        let p = cwd.join(a);
+        let p = p.canonicalize().unwrap_or(p);
+        if p.is_dir() {
+            if l.folder.is_none() {
+                l.folder = Some(p);
+            }
+        } else {
+            l.files.push(p);
+        }
+    }
+    l
+}
+
+/// Started from a launcher (Dock, Finder, app menu) rather than a terminal, the process gets a bare
+/// PATH without ~/.cargo/bin and friends. Like VS Code, ask the login shell for its PATH and use that.
+/// Call before any threads exist (it sets an environment variable).
+pub fn import_shell_path() {
+    let from_terminal = std::env::var_os("TERM").is_some_and(|t| t != "dumb");
+    let mut path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if !from_terminal {
+        if let Some(shell_path) = login_shell_path() {
+            let mut merged: Vec<PathBuf> = std::env::split_paths(&shell_path).collect();
+            let rest: Vec<PathBuf> = path.into_iter().filter(|p| !merged.contains(p)).collect();
+            merged.extend(rest);
+            path = merged;
+        }
+    }
+    // rustup's default location, in case the shell setup doesn't add it
+    if let Some(home) = std::env::var_os("HOME") {
+        let cargo_bin = PathBuf::from(home).join(".cargo/bin");
+        if cargo_bin.is_dir() && !path.contains(&cargo_bin) {
+            path.push(cargo_bin);
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(&path) {
+        // SAFETY: called at the very start of main; the only other thread (the shell reader) never reads the environment
+        unsafe { std::env::set_var("PATH", joined) };
+    }
+}
+
+/// PATH as the user's interactive login shell sets it (bash, zsh, fish, ...), with a 5 s limit.
+fn login_shell_path() -> Option<String> {
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| if cfg!(target_os = "macos") { "/bin/zsh".into() } else { "/bin/sh".into() });
+    let mut child = Command::new(shell)
+        .args(["-l", "-i", "-c", "env"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut out, &mut s);
+        let _ = tx.send(s);
+    });
+    let text = rx.recv_timeout(Duration::from_secs(5)).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    // shell greetings may print around it; PATH= starts its own line
+    text?.lines().find_map(|l| l.strip_prefix("PATH=")).map(str::to_string).filter(|p| !p.is_empty())
+}
+
+/// The nearest folder at or above `p` that has a Cargo.toml.
+pub fn cargo_root(p: &Path) -> Option<PathBuf> {
+    p.ancestors().skip_while(|d| !d.is_dir()).find(|d| d.join("Cargo.toml").is_file()).map(Path::to_path_buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +282,34 @@ mod tests {
         assert_eq!(i.files[&top.join("sub/new.txt")], '?');
         assert_eq!(i.files[&top.join("sub/b.txt")], 'D');
         assert!(i.dirs.contains(&top.join("sub")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `cargo test login_shell -- --ignored --nocapture`: what a launcher-started rusted would get.
+    #[test]
+    #[ignore]
+    fn login_shell_path_found() {
+        let p = login_shell_path().expect("shell PATH");
+        println!("{p}");
+        assert!(p.contains('/'));
+    }
+
+    #[test]
+    fn launch_args_like_vscode() {
+        let d = std::env::temp_dir().join(format!("rusted_launch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("proj/src")).unwrap();
+        std::fs::write(d.join("proj/Cargo.toml"), "").unwrap();
+        std::fs::write(d.join("proj/src/main.rs"), "").unwrap();
+        let d = d.canonicalize().unwrap();
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_launch(&a(&[]), &d), Launch::default());
+        assert_eq!(parse_launch(&a(&["."]), &d.join("proj")).folder, Some(d.join("proj")));
+        let l = parse_launch(&a(&["proj", "proj/src/main.rs"]), &d);
+        assert_eq!((l.folder, l.files), (Some(d.join("proj")), vec![d.join("proj/src/main.rs")]));
+        let l = parse_launch(&a(&["proj/src/main.rs"]), &d);
+        assert_eq!(l.folder, None);
+        assert_eq!(cargo_root(&l.files[0]), Some(d.join("proj")));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -308,12 +308,12 @@ fn scan() -> Vec<Dep> {
 
     v.push(match &rustup {
         Some(ver) => dep("rustup", "Manages toolchains and components (rust-analyzer, rust-src, rustfmt, clippy)", Ok, ver.clone(), None),
-        None => dep("rustup", "Manages toolchains and components (rust-analyzer, rust-src, rustfmt, clippy)", Warn, "not found — components must come from your distro", Some(rustup_install.clone())),
+        None => dep("rustup", "Manages toolchains and components (rust-analyzer, rust-src, rustfmt, clippy)", Warn, "not found, so components must come from your distro", Some(rustup_install.clone())),
     });
     let cargo = first_line("cargo", &["--version"]);
     v.push(match &cargo {
-        Some(ver) => dep("cargo", "Build, Run, Test, Check (toolbar and Ctrl+Shift+P → Cargo)", Ok, ver.clone(), None),
-        None => dep("cargo", "Build, Run, Test, Check (toolbar and Ctrl+Shift+P → Cargo)", Missing, "not found", Some(rustup_install.clone())),
+        Some(ver) => dep("cargo", "Build, Run, Test, Check (Run / Build / Test menus)", Ok, ver.clone(), None),
+        None => dep("cargo", "Build, Run, Test, Check (Run / Build / Test menus)", Missing, "not found", Some(rustup_install.clone())),
     });
     let rustc = first_line("rustc", &["--version"]);
     v.push(match &rustc {
@@ -357,7 +357,7 @@ fn scan() -> Vec<Dep> {
         }
     } else {
         let gdb = first_line("gdb", &["--version"]);
-        let feature = "Debugging (F5, breakpoints, stepping, variables) — needs gdb 14+ with Python";
+        let feature = "Debugging (F5, breakpoints, stepping, variables). Needs gdb 14+ with Python";
         v.push(match &gdb {
             None => dep("gdb", feature, Missing, "not found", pkg_install("gdb")),
             Some(ver) => {
@@ -368,9 +368,9 @@ fn scan() -> Vec<Dep> {
                     .output()
                     .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("rusted-ok"));
                 if major < 14 {
-                    dep("gdb", feature, Missing, format!("{ver} — too old for DAP (needs 14+)"), pkg_install("gdb"))
+                    dep("gdb", feature, Missing, format!("{ver}: too old for DAP (needs 14+)"), pkg_install("gdb"))
                 } else if !py {
-                    dep("gdb", feature, Missing, format!("{ver} — built without Python"), pkg_install("gdb"))
+                    dep("gdb", feature, Missing, format!("{ver}: built without Python"), pkg_install("gdb"))
                 } else {
                     dep("gdb", feature, Ok, ver.clone(), None)
                 }
@@ -388,7 +388,7 @@ fn scan() -> Vec<Dep> {
     v.push(if prof_ok {
         dep("Profiler sampler", "CPU profiler (Ctrl+Shift+F5)", Ok, "built into this rusted", None)
     } else {
-        let fix = if cc.is_some() { "C compiler found now: rebuild rusted (cargo build --release)".to_string() } else { format!("{} — then rebuild rusted", pkg_install("gcc").unwrap_or("Install gcc or clang".into())) };
+        let fix = if cc.is_some() { "C compiler found now: rebuild rusted (cargo build --release)".to_string() } else { format!("{}, then rebuild rusted", pkg_install("gcc").unwrap_or("Install gcc or clang".into())) };
         dep("Profiler sampler", "CPU profiler (Ctrl+Shift+F5)", Missing, "rusted was built without a C compiler", Some(fix))
     });
 
@@ -401,6 +401,19 @@ fn scan() -> Vec<Dep> {
 
 // ---------------------------------------------------------------- about
 
+/// The app icon as a texture (loaded once).
+pub fn app_icon(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::unique("app_icon");
+    if let Some(t) = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return t;
+    }
+    let icon = eframe::icon_data::from_png_bytes(crate::ICON_PNG).unwrap_or_default();
+    let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+    let t = ctx.load_texture("app_icon", img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+    t
+}
+
 pub fn about_ui(ui: &mut egui::Ui) {
     let th = theme();
     let version = env!("RUSTED_VERSION");
@@ -410,15 +423,7 @@ pub fn about_ui(ui: &mut egui::Ui) {
     let os = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     ui.vertical_centered(|ui| {
         ui.add_space(6.0);
-        let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(egui::Id::unique("about_icon")));
-        let tex = tex.unwrap_or_else(|| {
-            let icon = eframe::icon_data::from_png_bytes(crate::ICON_PNG).unwrap_or_default();
-            let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
-            let t = ui.ctx().load_texture("about_icon", img, egui::TextureOptions::LINEAR);
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("about_icon"), t.clone()));
-            t
-        });
-        ui.add(egui::Image::new((tex.id(), egui::vec2(88.0, 88.0))));
+        ui.add(egui::Image::new((app_icon(ui.ctx()).id(), egui::vec2(88.0, 88.0))));
         ui.label(RichText::new("rusted").size(26.0).strong().color(th.accent));
         ui.label(RichText::new("A Rust IDE that feels at home").weak());
         ui.add_space(8.0);

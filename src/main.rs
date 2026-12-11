@@ -160,6 +160,35 @@ fn chord(ctx: &egui::Context, ctrl: bool, shift: bool, alt: bool, k: Key) -> boo
     })
 }
 
+/// Dev hook for README screenshots. Nothing is saved (session, settings, recent folders) in this mode.
+///
+/// * `RUSTED_SCREENSHOT=out.png`   capture the window after `RUSTED_SHOT_AFTER` seconds (default 12), save, quit
+/// * `RUSTED_SIZE=1600x1000`       window size
+/// * `RUSTED_THEME=light|nord|tokyo`
+/// * `RUSTED_LINE=40`              caret on that line (1-based)
+/// * `RUSTED_PANEL=420`            height of the terminal / tests panel
+/// * `RUSTED_PREVIEW=1`            Markdown preview on the active file
+/// * `RUSTED_SETTINGS=general|keys|deps|about`
+/// * `RUSTED_COMPLETE=line:col`    (1-based) put the caret there and ask for completions once rust-analyzer is up
+struct Shot {
+    path: PathBuf,
+    after: Duration,
+    requested: bool,
+    complete: Option<(usize, usize, bool)>,
+}
+
+impl Shot {
+    fn from_env() -> Option<Self> {
+        let path = PathBuf::from(std::env::var_os("RUSTED_SCREENSHOT")?);
+        let after = std::env::var("RUSTED_SHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(12.0);
+        let complete = std::env::var("RUSTED_COMPLETE").ok().and_then(|v| {
+            let (l, c) = v.split_once(':')?;
+            Some((l.parse::<usize>().ok()?.saturating_sub(1), c.parse::<usize>().ok()?.saturating_sub(1), false))
+        });
+        Some(Self { path, after: Duration::from_secs_f64(after), requested: false, complete })
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TabAct {
     Close,
@@ -254,13 +283,6 @@ fn window_resize_edges(ctx: &egui::Context) {
 }
 
 /// Small rounded read-only label (branch, counts).
-fn chip(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
-    let t = theme::theme();
-    egui::Frame::new().fill(t.raised).corner_radius(egui::CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
-        ui.label(text);
-    });
-}
-
 fn rail_button(ui: &mut egui::Ui, icon: &str, tip: &str, selected: bool) -> egui::Response {
     let t = theme::theme();
     let fill = if selected { t.accent.gamma_multiply(0.22) } else { egui::Color32::TRANSPARENT };
@@ -280,6 +302,10 @@ struct Buffer {
     md: Option<markdown::Preview>,
 }
 
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
 type DiskStamp = (std::time::SystemTime, u64);
 
 fn disk_stamp(path: &Path) -> Option<DiskStamp> {
@@ -295,7 +321,12 @@ impl Buffer {
 }
 
 struct App {
+    /// The open folder; the home directory while none is open (see `folder`).
     root: PathBuf,
+    /// A folder is open. Without one, rusted shows the welcome / Open Folder state, like VS Code.
+    folder: bool,
+    /// A folder picked from a Recent list, opened at the end of the frame.
+    pending_folder: Option<PathBuf>,
     buffers: Vec<Buffer>,
     active: usize,
     terms: Vec<Terminal>,
@@ -349,6 +380,8 @@ struct App {
     /// dev hook: RUSTED_PROFILE=runnableLine profiles the runnable there once available
     auto_profile: Option<usize>,
     started: Instant,
+    /// dev hook for README screenshots, see `Shot`
+    shot: Option<Shot>,
     disk_checked: Instant,
     auto_rename: Option<(usize, usize, String)>,
     /// dev hook state: (line, start col, end col, title substring, requested)
@@ -357,6 +390,7 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        egui_extras::install_image_loaders(&cc.egui_ctx); // PNG / JPEG / GIF / SVG, local or https, for the Markdown preview
         let settings = Settings::load();
         theme::set_theme(settings.theme());
         cc.egui_ctx.set_visuals(settings.theme().visuals());
@@ -368,9 +402,14 @@ impl App {
                 w.corner_radius = egui::CornerRadius::same(5);
             }
         });
-        let root = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap());
-        let root = root.canonicalize().unwrap_or(root);
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| home_dir());
+        let launch = project::parse_launch(&args, &cwd);
+        let folder = launch.folder.is_some();
+        let root = launch.folder.clone().unwrap_or_else(home_dir);
         let mut app = Self {
+            folder,
+            pending_folder: None,
             root: root.clone(),
             buffers: vec![],
             active: 0,
@@ -428,6 +467,7 @@ impl App {
                 Some((a.parse().ok()?, b.parse().ok()?))
             }),
             started: Instant::now(),
+            shot: Shot::from_env(),
             disk_checked: Instant::now(),
             // dev hook: RUSTED_RENAME=line:col:newName renames the symbol there once rust-analyzer is up
             // dev hook: RUSTED_REFACTOR=line:startcol:endcol:Title selects that range and applies the matching refactor
@@ -440,26 +480,63 @@ impl App {
                 Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.to_string()))
             }),
         };
+        app.palette.scan_enabled = app.folder;
         app.restart_terminal(&cc.egui_ctx);
         app.start_lsp();
-        let root = app.root.clone();
-        app.tests.scan(&root);
+        if app.folder {
+            let root = app.root.clone();
+            app.tests.scan(&root);
+            if app.shot.is_none() {
+                project::add_recent_folder(&root);
+            }
+        }
         // dev hook: RUSTED_TESTS=1 opens the Tests tab and runs every test
         if std::env::var_os("RUSTED_TESTS").is_some() {
             app.bottom = Bottom::Tests;
             let root = app.root.clone();
             app.tests.run_all(&root);
         }
-        if std::env::args().len() <= 2 {
+        if launch.files.is_empty() {
             app.restore_session();
         }
-        for f in std::env::args().skip(2) {
-            app.open(Path::new(&f));
+        for f in &launch.files {
+            app.open(f);
+        }
+        if !app.folder && !launch.files.is_empty() {
+            app.restart_lsp(); // single files: rust-analyzer on the crate around them
         }
         // dev hooks for screenshots/testing: RUSTED_PALETTE="t:query" | ">cmd", RUSTED_FIND=query
         if let Ok(v) = std::env::var("RUSTED_PALETTE") {
             let (anything, text) = v.strip_prefix("t:").map_or((false, v.as_str()), |t| (true, t));
             app.palette.show(&cc.egui_ctx, text, anything);
+        }
+        if app.shot.is_some() {
+            if let Ok(t) = std::env::var("RUSTED_THEME") {
+                let mut th = theme::Theme::of(theme::Kind::parse(&t));
+                th.font = app.settings.font;
+                theme::set_theme(th);
+                cc.egui_ctx.set_visuals(th.visuals());
+            }
+            // RUSTED_LINE=n (1-based): caret on that line of the active file
+            if let Some(l) = std::env::var("RUSTED_LINE").ok().and_then(|v| v.parse::<usize>().ok()) {
+                if let Some(e) = app.ed() {
+                    e.goto(l.saturating_sub(1), 0);
+                }
+            }
+            if std::env::var_os("RUSTED_PREVIEW").is_some() {
+                if let Some(b) = app.buffers.get_mut(app.active) {
+                    b.md = Some(markdown::Preview::default());
+                }
+            }
+            if let Ok(t) = std::env::var("RUSTED_SETTINGS") {
+                app.show_settings = true;
+                app.prefs.tab = match t.as_str() {
+                    "keys" => prefs::Tab::Keys,
+                    "deps" => prefs::Tab::Deps,
+                    "about" => prefs::Tab::About,
+                    _ => prefs::Tab::General,
+                };
+            }
         }
         if let Ok(q) = std::env::var("RUSTED_FIND") {
             if let Some(e) = app.ed() {
@@ -521,6 +598,9 @@ impl App {
     // ---------- session ----------
     fn save_session(&mut self) {
         self.session_saved = Instant::now();
+        if !self.folder || self.shot.is_some() {
+            return;
+        }
         let files = self
             .buffers
             .iter()
@@ -534,6 +614,9 @@ impl App {
     }
 
     fn restore_session(&mut self) {
+        if !self.folder {
+            return;
+        }
         let Some(s) = project::load_session(&self.root) else { return };
         for f in &s.files {
             if let Some(i) = self.open_background(&f.path) {
@@ -549,7 +632,10 @@ impl App {
         self.pend.clear();
         self.diags.clear();
         self.progress.clear();
-        match Lsp::start(&self.ctx, &self.root) {
+        // with no folder open, files still get IntelliSense from the Cargo project around them
+        let root = if self.folder { Some(self.root.clone()) } else { self.buffers.iter().find_map(|b| project::cargo_root(&b.path)) };
+        let Some(root) = root else { return };
+        match Lsp::start(&self.ctx, &root) {
             Ok(l) => self.lsp = Some(l),
             Err(e) => self.status = format!("rust-analyzer unavailable: {e}"),
         }
@@ -596,6 +682,9 @@ impl App {
     fn open_folder(&mut self, p: PathBuf) {
         self.save_session();
         self.git.reset();
+        project::add_recent_folder(&p);
+        self.folder = true;
+        self.palette.scan_enabled = true;
         self.root = p;
         self.buffers.clear();
         self.active = 0;
@@ -609,6 +698,251 @@ impl App {
         self.restore_session();
         let root = self.root.clone();
         self.tests.scan(&root);
+    }
+
+    /// File / Edit / View / Run / Build / Test / Help. Returns the picked command and where the last menu ends
+    /// (egui's menu bar claims the full width, so the caller can't tell from the cursor).
+    fn menu_bar(&mut self, ui: &mut egui::Ui) -> (Option<Cmd>, f32) {
+        let mut pick = None;
+        let has_ed = !self.buffers.is_empty();
+        let lsp = has_ed && self.lsp.is_some();
+        let folder = self.folder;
+        let debugging = self.dbg.phase != Phase::Idle;
+        fn mi(ui: &mut egui::Ui, pick: &mut Option<Cmd>, text: &str, cmd: Cmd, enabled: bool) {
+            if ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(keymap::label(cmd))).clicked() {
+                *pick = Some(cmd);
+            }
+        }
+        fn link(ui: &mut egui::Ui, text: &str, url: &str) {
+            if ui.button(text).on_hover_text(url).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+        let width = |ui: &mut egui::Ui| ui.set_min_width(250.0);
+        let end = egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                width(ui);
+                mi(ui, &mut pick, "New File…", Cmd::NewFile, folder);
+                mi(ui, &mut pick, "New Folder…", Cmd::NewFolder, folder);
+                ui.separator();
+                mi(ui, &mut pick, "Open Folder…", Cmd::OpenFolder, true);
+                let recent: Vec<PathBuf> = project::recent_folders().into_iter().filter(|p| !folder || *p != self.root).take(10).collect();
+                ui.add_enabled_ui(!recent.is_empty(), |ui| {
+                    ui.menu_button("Open Recent", |ui| {
+                        width(ui);
+                        for p in recent {
+                            let name = p.file_name().map_or(p.display().to_string(), |n| n.to_string_lossy().into_owned());
+                            if ui.button(name).on_hover_text(p.display().to_string()).clicked() {
+                                self.pending_folder = Some(p);
+                            }
+                        }
+                    });
+                });
+                mi(ui, &mut pick, "Close Folder", Cmd::CloseFolder, folder);
+                ui.separator();
+                mi(ui, &mut pick, "Save", Cmd::Save, has_ed);
+                mi(ui, &mut pick, "Save All", Cmd::SaveAll, has_ed);
+                mi(ui, &mut pick, "Close Tab", Cmd::CloseTab, has_ed);
+                ui.separator();
+                mi(ui, &mut pick, "Settings…", Cmd::Settings, true);
+                mi(ui, &mut pick, "Keyboard Shortcuts…", Cmd::KeyBindings, true);
+                ui.separator();
+                mi(ui, &mut pick, "Exit", Cmd::Quit, true);
+            });
+            ui.menu_button("Edit", |ui| {
+                width(ui);
+                mi(ui, &mut pick, "Undo", Cmd::Undo, has_ed);
+                mi(ui, &mut pick, "Redo", Cmd::Redo, has_ed);
+                ui.separator();
+                mi(ui, &mut pick, "Cut", Cmd::Cut, has_ed);
+                mi(ui, &mut pick, "Copy", Cmd::Copy, has_ed);
+                mi(ui, &mut pick, "Paste", Cmd::Paste, has_ed);
+                mi(ui, &mut pick, "Select All", Cmd::SelectAll, has_ed);
+                ui.separator();
+                mi(ui, &mut pick, "Find", Cmd::FindInFile, has_ed);
+                mi(ui, &mut pick, "Replace", Cmd::ReplaceInFile, has_ed);
+                mi(ui, &mut pick, "Find in Files", Cmd::FindInFiles, folder);
+                ui.separator();
+                mi(ui, &mut pick, "Toggle Line Comment", Cmd::ToggleComment, has_ed);
+                mi(ui, &mut pick, "Format Document", Cmd::FormatDocument, lsp);
+                ui.separator();
+                ui.menu_button("Go to", |ui| {
+                    width(ui);
+                    mi(ui, &mut pick, "File…", Cmd::QuickOpen, folder);
+                    mi(ui, &mut pick, "Symbol in Workspace…", Cmd::GoToAnything, folder);
+                    mi(ui, &mut pick, "Symbol in File…", Cmd::GoToSymbolInFile, lsp);
+                    mi(ui, &mut pick, "Line…", Cmd::GoToLine, has_ed);
+                });
+                ui.menu_button("Refactor", |ui| {
+                    width(ui);
+                    mi(ui, &mut pick, "Rename Symbol", Cmd::Rename, lsp);
+                    mi(ui, &mut pick, "Quick Fix…", Cmd::QuickFix, lsp);
+                    mi(ui, &mut pick, "Refactor…", Cmd::Refactor, lsp);
+                });
+                ui.menu_button("Navigate", |ui| {
+                    width(ui);
+                    mi(ui, &mut pick, "Go to Definition", Cmd::GotoDefinition, lsp);
+                    mi(ui, &mut pick, "Go to Type Definition", Cmd::GoToTypeDefinition, lsp);
+                    mi(ui, &mut pick, "Go to Implementations", Cmd::GoToImplementation, lsp);
+                    mi(ui, &mut pick, "Find All References", Cmd::FindReferences, lsp);
+                });
+            });
+            ui.menu_button("View", |ui| {
+                width(ui);
+                mi(ui, &mut pick, "Command Palette…", Cmd::CommandPalette, true);
+                ui.separator();
+                mi(ui, &mut pick, "Explorer", Cmd::ShowExplorer, true);
+                mi(ui, &mut pick, "Search", Cmd::FindInFiles, folder);
+                mi(ui, &mut pick, "Problems", Cmd::ToggleProblems, true);
+                mi(ui, &mut pick, "Terminal", Cmd::ToggleTerminal, true);
+                mi(ui, &mut pick, "Tests", Cmd::ToggleTests, true);
+                mi(ui, &mut pick, "Toggle Sidebar", Cmd::ToggleSidebar, true);
+                ui.separator();
+                mi(ui, &mut pick, "Inlay Hints", Cmd::ToggleInlayHints, true);
+                mi(ui, &mut pick, "Markdown Preview", Cmd::MarkdownPreview, has_ed);
+                mi(ui, &mut pick, "Fold All", Cmd::FoldAll, has_ed);
+                mi(ui, &mut pick, "Unfold All", Cmd::UnfoldAll, has_ed);
+                ui.separator();
+                mi(ui, &mut pick, "Next Theme", Cmd::ToggleTheme, true);
+                mi(ui, &mut pick, "Zoom In", Cmd::FontBigger, true);
+                mi(ui, &mut pick, "Zoom Out", Cmd::FontSmaller, true);
+            });
+            ui.menu_button("Run", |ui| {
+                width(ui);
+                mi(ui, &mut pick, "Run", Cmd::Cargo("run"), folder);
+                mi(ui, &mut pick, "Run Release", Cmd::Cargo("run --release"), folder);
+                mi(ui, &mut pick, "Run at Cursor", Cmd::RunAtCursor, lsp);
+                ui.separator();
+                mi(ui, &mut pick, if debugging { "Continue" } else { "Start Debugging" }, Cmd::DebugStart, folder);
+                mi(ui, &mut pick, "Debug at Cursor", Cmd::DebugAtCursor, lsp);
+                mi(ui, &mut pick, "Stop Debugging", Cmd::DebugStop, debugging);
+                mi(ui, &mut pick, "Step Over", Cmd::DebugStepOver, debugging);
+                mi(ui, &mut pick, "Step Into", Cmd::DebugStepIn, debugging);
+                mi(ui, &mut pick, "Step Out", Cmd::DebugStepOut, debugging);
+                mi(ui, &mut pick, "Toggle Breakpoint", Cmd::ToggleBreakpoint, has_ed);
+                mi(ui, &mut pick, "Debug Panel", Cmd::ToggleDebugPanel, debugging);
+                ui.separator();
+                mi(ui, &mut pick, "Profile CPU at Cursor", Cmd::ProfileAtCursor, lsp);
+                mi(ui, &mut pick, "Profile Panel", Cmd::ToggleProfilePanel, true);
+            });
+            ui.menu_button("Build", |ui| {
+                width(ui);
+                mi(ui, &mut pick, "Build", Cmd::Cargo("build"), folder);
+                mi(ui, &mut pick, "Build Release", Cmd::Cargo("build --release"), folder);
+                mi(ui, &mut pick, "Check", Cmd::Cargo("check"), folder);
+                ui.separator();
+                mi(ui, &mut pick, "Clippy", Cmd::Cargo("clippy"), folder);
+                mi(ui, &mut pick, "Format Project (cargo fmt)", Cmd::Cargo("fmt"), folder);
+                mi(ui, &mut pick, "Docs (open)", Cmd::Cargo("doc --open"), folder);
+                ui.separator();
+                mi(ui, &mut pick, "Clean", Cmd::Cargo("clean"), folder);
+                mi(ui, &mut pick, "Update Dependencies", Cmd::Cargo("update"), folder);
+                ui.separator();
+                mi(ui, &mut pick, "Restart rust-analyzer", Cmd::RestartRustAnalyzer, true);
+            });
+            ui.menu_button("Test", |ui| {
+                width(ui);
+                mi(ui, &mut pick, "Run All Tests", Cmd::RunTests, folder);
+                mi(ui, &mut pick, "Rerun Failed", Cmd::RerunFailedTests, folder);
+                mi(ui, &mut pick, "Run Test at Cursor", Cmd::RunAtCursor, lsp);
+                mi(ui, &mut pick, "Debug Test at Cursor", Cmd::DebugAtCursor, lsp);
+                ui.separator();
+                mi(ui, &mut pick, "Tests Panel", Cmd::ToggleTests, true);
+                mi(ui, &mut pick, "cargo test in Terminal", Cmd::Cargo("test"), folder);
+            });
+            ui.menu_button("Help", |ui| {
+                width(ui);
+                mi(ui, &mut pick, "Show All Commands", Cmd::CommandPalette, true);
+                mi(ui, &mut pick, "Keyboard Shortcuts", Cmd::KeyBindings, true);
+                mi(ui, &mut pick, "Check Dependencies", Cmd::CheckDependencies, true);
+                ui.separator();
+                link(ui, "The Rust Book", "https://doc.rust-lang.org/book/");
+                link(ui, "Rust by Example", "https://doc.rust-lang.org/rust-by-example/");
+                link(ui, "Standard Library Docs", "https://doc.rust-lang.org/std/");
+                link(ui, "Crates (crates.io)", "https://crates.io/");
+                link(ui, "Crate Docs (docs.rs)", "https://docs.rs/");
+                ui.separator();
+                link(ui, "Report an Issue", "https://github.com/kiruva/rusted/issues");
+                mi(ui, &mut pick, "About rusted", Cmd::About, true);
+            });
+            ui.cursor().left() // just past the Help menu
+        });
+        (pick, end.inner)
+    }
+
+    fn shot_frame(&mut self, ctx: &egui::Context) {
+        let Some(shot) = &mut self.shot else { return };
+        ctx.request_repaint_after(Duration::from_millis(200));
+        if let Some((line, col, done)) = &mut shot.complete {
+            let ready = self.buffers.get(self.active).is_some_and(|b| b.editor.lsp_on) && self.progress.is_empty();
+            if !*done && ready && self.started.elapsed() > shot.after.saturating_sub(Duration::from_secs(4)) {
+                *done = true;
+                let (l, c) = (*line, *col);
+                if let Some(e) = self.ed() {
+                    e.goto(l, c);
+                    e.request_completion(None);
+                }
+                self.focus_editor = true;
+            }
+        }
+        let shot = self.shot.as_mut().unwrap();
+        if !shot.requested && self.started.elapsed() > shot.after {
+            shot.requested = true;
+            let (path, c) = (shot.path.clone(), ctx.clone());
+            let save = egui::ScreenshotCallback::new(move |img| {
+                let [w, h] = img.size;
+                let bytes: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
+                match image::save_buffer(&path, &bytes, w as u32, h as u32, image::ColorType::Rgba8) {
+                    Ok(()) => eprintln!("screenshot saved: {}", path.display()),
+                    Err(e) => eprintln!("screenshot failed: {e}"),
+                }
+                c.send_viewport_cmd(egui::ViewportCommand::Close);
+                c.request_repaint();
+            });
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(save));
+        }
+    }
+
+    /// Clickable list of recently opened folders (welcome screen, empty explorer).
+    fn recent_list(&mut self, ui: &mut egui::Ui) {
+        let recent = project::recent_folders();
+        if recent.is_empty() {
+            return;
+        }
+        ui.add_space(14.0);
+        ui.label(RichText::new("Recent").strong());
+        let home = home_dir();
+        for p in recent.into_iter().take(8) {
+            let name = p.file_name().map_or(p.display().to_string(), |n| n.to_string_lossy().into_owned());
+            let dir = p.parent().map(|d| d.strip_prefix(&home).map_or(d.display().to_string(), |r| format!("~/{}", r.display()))).unwrap_or_default();
+            ui.horizontal(|ui| {
+                if ui.link(RichText::new(name).color(theme::theme().accent)).on_hover_text(p.display().to_string()).clicked() {
+                    self.pending_folder = Some(p.clone());
+                }
+                ui.label(RichText::new(dir).weak().small());
+            });
+        }
+    }
+
+    /// Back to the no-folder state (File: Close Folder).
+    fn close_folder(&mut self) {
+        self.save_session();
+        self.git.reset();
+        self.folder = false;
+        self.root = home_dir();
+        self.palette.scan_enabled = false;
+        self.palette.set_root(&self.root);
+        self.buffers.clear();
+        self.active = 0;
+        self.diags.clear();
+        self.sq = SearchUi::default();
+        self.rename = None;
+        self.actions = None;
+        self.refs = None;
+        self.tests = testrun::TestRun::new(&self.ctx);
+        let ctx = self.ctx.clone();
+        self.restart_terminal(&ctx);
+        self.start_lsp();
     }
 
     fn restart_lsp(&mut self) {
@@ -1092,6 +1426,10 @@ impl App {
                 self.save_all();
                 self.show_term = true;
                 self.bottom = Bottom::Tests;
+                if !self.folder {
+                    self.status = "Open a folder to run its tests".into();
+                    return;
+                }
                 let root = self.root.clone();
                 self.tests.run_all(&root);
             }
@@ -1099,6 +1437,10 @@ impl App {
                 self.save_all();
                 self.show_term = true;
                 self.bottom = Bottom::Tests;
+                if !self.folder {
+                    self.status = "Open a folder to run its tests".into();
+                    return;
+                }
                 let root = self.root.clone();
                 self.tests.rerun_failed(&root);
             }
@@ -1231,6 +1573,27 @@ impl App {
                     } else {
                         self.status = "Preview is available for Markdown files".into();
                     }
+                }
+            }
+            Cmd::CloseFolder => self.close_folder(),
+            Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::ShowExplorer => {
+                self.show_sidebar = true;
+                self.side = Side::Explorer;
+            }
+            Cmd::Undo | Cmd::Redo | Cmd::Cut | Cmd::Copy | Cmd::Paste | Cmd::SelectAll | Cmd::ToggleComment => {
+                if let Some(e) = self.buffers.get_mut(self.active).map(|b| &mut b.editor) {
+                    match cmd {
+                        Cmd::Undo => e.undo(),
+                        Cmd::Redo => e.redo(),
+                        Cmd::Cut => ctx.copy_text(e.cut()),
+                        Cmd::Copy => ctx.copy_text(e.selected_text()),
+                        // the window reads the clipboard and sends it to the focused editor next frame
+                        Cmd::Paste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+                        Cmd::SelectAll => e.select_all(),
+                        _ => e.toggle_comment(),
+                    }
+                    self.focus_editor = true;
                 }
             }
             Cmd::OpenFolder => {
@@ -1487,7 +1850,11 @@ impl App {
                     .filter(|b| b.editor.is_dirty())
                     .map(|b| (b.path.clone(), b.editor.text()))
                     .collect();
-                sq.search = Some(ProjectSearch::start(&self.root, re, &self.ctx, overlays));
+                if self.folder {
+                    sq.search = Some(ProjectSearch::start(&self.root, re, &self.ctx, overlays));
+                } else {
+                    sq.error = Some("Open a folder to search in files".into());
+                }
             }
             Err(e) => sq.error = (!e.is_empty()).then_some(e),
         }
@@ -2167,7 +2534,9 @@ impl App {
         self.palette.set_root(&self.root.clone());
         let ctx = self.ctx.clone();
         self.git.reset();
-        self.git.refresh(&self.root, &ctx);
+        if self.folder {
+            self.git.refresh(&self.root, &ctx);
+        }
     }
 
     fn do_explorer_op(&mut self, op: &ExOp, text: &str) -> Result<(), String> {
@@ -2284,7 +2653,7 @@ impl App {
         let mut open = self.show_settings;
         let before = (self.settings.kind, self.settings.font, self.settings.inlay_hints, self.settings.native_titlebar);
         let mut keys_changed = false;
-        egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_TOP).default_pos(ctx.content_rect().center_top() + egui::vec2(0.0, 70.0)).show(ctx, |ui| {
             ui.set_width(640.0);
             ui.horizontal(|ui| {
                 for (t, name) in prefs::Tab::ALL {
@@ -2412,7 +2781,9 @@ impl eframe::App for App {
             self.run_cmd(c);
         }
         self.poll_lsp();
-        self.git.poll(&self.root.clone(), &ctx);
+        if self.folder {
+            self.git.poll(&self.root.clone(), &ctx);
+        }
         if ctx.input(|i| i.viewport().close_requested()) || self.session_saved.elapsed() > Duration::from_secs(15) {
             self.save_session();
         }
@@ -2441,27 +2812,25 @@ impl eframe::App for App {
                 }
             }
             ui.horizontal(|ui| {
-                let name = self.root.file_name().map_or("project".into(), |n| n.to_string_lossy().into_owned());
-                if ui.add(egui::Button::new(RichText::new(format!("📁 {name}  ⏷")).strong()).fill(th.raised)).on_hover_text("Open folder…").clicked() {
-                    self.run_cmd(Cmd::OpenFolder);
-                }
-                if !self.git.branch().is_empty() {
-                    chip(ui, format!("⎇ {}", self.git.branch()));
-                }
-                ui.add_space(8.0);
-                let run = egui::Button::new(RichText::new("▶  Run").strong().color(th.accent_fg)).fill(th.accent_strong).min_size(egui::vec2(72.0, 0.0));
-                if ui.add(run).on_hover_text("cargo run").clicked() {
-                    self.run_in_terminal("cargo run");
-                }
-                ui.add_space(4.0);
-                for (label, cmd) in [("🔨 Build", "cargo build"), ("🧪 Test", "cargo test"), ("✔ Check", "cargo check"), ("📎 Clippy", "cargo clippy")] {
-                    if ui.button(label).on_hover_text(if cmd == "cargo test" { "Run all tests in the Tests panel" } else { cmd }).clicked() {
-                        if cmd == "cargo test" {
-                            self.run_cmd(Cmd::RunTests);
-                        } else {
-                            self.run_in_terminal(cmd);
-                        }
+                ui.add(egui::Image::new((prefs::app_icon(&ctx).id(), egui::vec2(18.0, 18.0))));
+                ui.add_space(2.0);
+                let (pick, menus_end) = self.menu_bar(ui);
+                // command center: VS Code's search pill in the middle, opens Go to File
+                let name = if self.folder { self.root.file_name().map_or("rusted".into(), |n| n.to_string_lossy().into_owned()) } else { "rusted".into() };
+                let full = ui.max_rect();
+                let w = (full.width() * 0.32).clamp(160.0, 420.0);
+                let pill = egui::Rect::from_center_size(egui::pos2(full.center().x, full.center().y), egui::vec2(w, 24.0));
+                let right_reserved = if custom_titlebar { 3.0 * 38.0 + 16.0 } else { 16.0 };
+                if pill.left() > menus_end + 12.0 && pill.right() < full.right() - right_reserved {
+                    let keys = keymap::label(Cmd::QuickOpen);
+                    let text = RichText::new(format!("🔍  {name}")).color(th.weak);
+                    let r = ui.put(pill, egui::Button::new(text).fill(th.raised).stroke(egui::Stroke::new(1.0, th.border)).corner_radius(6));
+                    if r.on_hover_text(format!("Go to file ({keys}), > for commands")).clicked() {
+                        self.run_cmd(Cmd::QuickOpen);
                     }
+                }
+                if let Some(c) = pick {
+                    self.run_cmd(c);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if custom_titlebar {
@@ -2476,16 +2845,6 @@ impl eframe::App for App {
                         if win_button(ui, "🗕", false).on_hover_text("Minimize").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.add_space(8.0);
-                    }
-                    if ui.selectable_label(self.show_settings, "⚙").on_hover_text("Settings (Ctrl+,)").clicked() {
-                        self.show_settings = !self.show_settings;
-                    }
-                    ui.toggle_value(&mut self.show_problems, format!("⛔ {n_err}  ⚠ {n_warn}")).on_hover_text("Problems (Ctrl+Shift+M)");
-                    ui.toggle_value(&mut self.show_term, "⌨ Terminal").on_hover_text("Toggle terminal (Ctrl+`)");
-                    if self.buffers.iter().any(|b| b.editor.is_dirty()) && ui.button("💾 Save All").clicked() {
-                        self.save_all();
                     }
                 });
             });
@@ -2562,7 +2921,7 @@ impl eframe::App for App {
             });
         });
         if self.show_term {
-            egui::Panel::bottom("terminal").resizable(true).default_size(200.0).frame(card(0, 4).fill(th.term_bg)).show_separator_line(false).show(ui, |ui| {
+            egui::Panel::bottom("terminal").resizable(true).default_size(std::env::var("RUSTED_PANEL").ok().and_then(|v| v.parse().ok()).unwrap_or(200.0)).frame(card(0, 4).fill(th.term_bg)).show_separator_line(false).show(ui, |ui| {
                 ui.visuals_mut().override_text_color = Some(th.term_fg);
                 ui.visuals_mut().widgets.hovered.weak_bg_fill = th.term_fg.gamma_multiply(0.12);
                 let (mut close, mut add) = (None, false);
@@ -2707,6 +3066,18 @@ impl eframe::App for App {
                             });
                         });
                         ui.add_space(2.0);
+                        if !self.folder {
+                            ui.add_space(12.0);
+                            ui.label(RichText::new("No folder opened.").weak());
+                            ui.add_space(6.0);
+                            if ui.add(egui::Button::new(RichText::new("Open Folder").color(th.accent_fg)).fill(th.accent_strong).min_size(egui::vec2(ui.available_width(), 28.0))).clicked() {
+                                self.run_cmd(Cmd::OpenFolder);
+                            }
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Or start rusted from a terminal: rusted .").weak().small());
+                            self.recent_list(ui);
+                            return;
+                        }
                         egui::ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
                             let root = self.root.clone();
                             let name = root.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -2851,6 +3222,13 @@ impl eframe::App for App {
                             ui.end_row();
                         }
                     });
+                    if !self.folder {
+                        ui.add_space(16.0);
+                        if ui.add(egui::Button::new(RichText::new("📁  Open Folder…").color(th.accent_fg)).fill(th.accent_strong).min_size(egui::vec2(180.0, 30.0))).clicked() {
+                            self.run_cmd(Cmd::OpenFolder);
+                        }
+                        ui.allocate_ui(egui::vec2(320.0, 260.0), |ui| self.recent_list(ui));
+                    }
                 });
                 return;
             };
@@ -2957,10 +3335,10 @@ impl eframe::App for App {
         self.lsp_events(self.active);
 
         let title = {
-            let proj = self.root.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            let proj = if self.folder { self.root.file_name().map_or(String::new(), |n| format!("{} - ", n.to_string_lossy())) } else { String::new() };
             match self.buffers.get(self.active) {
-                Some(b) => format!("{}{} — {proj} — rusted", if b.editor.is_dirty() { "● " } else { "" }, b.path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())),
-                None => format!("{proj} — rusted"),
+                Some(b) => format!("{}{} - {proj}rusted", if b.editor.is_dirty() { "● " } else { "" }, b.path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())),
+                None => format!("{proj}rusted"),
             }
         };
         if title != self.last_title {
@@ -3008,6 +3386,10 @@ impl eframe::App for App {
                 }
             }
         }
+        if let Some(p) = self.pending_folder.take() {
+            self.open_folder(p);
+        }
+        self.shot_frame(&ctx);
         if !self.settings.native_titlebar {
             window_resize_edges(&ctx); // last, so its cursor wins over the widgets underneath
         }
@@ -3018,11 +3400,20 @@ impl eframe::App for App {
 pub const ICON_PNG: &[u8] = include_bytes!("../assets/rusted-256.png");
 
 fn main() -> eframe::Result {
+    project::import_shell_path();
     eframe::run_native(
         "rusted",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1280.0, 800.0])
+                .with_inner_size(
+                    std::env::var("RUSTED_SIZE")
+                        .ok()
+                        .and_then(|v| {
+                            let (w, h) = v.split_once('x')?;
+                            Some([w.parse().ok()?, h.parse().ok()?])
+                        })
+                        .unwrap_or([1280.0, 800.0]),
+                )
                 .with_min_inner_size([480.0, 300.0])
                 .with_app_id("rusted")
                 .with_icon(eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default())

@@ -47,3 +47,19 @@ jobs:
       - run: cargo build --locked
       - run: cargo test --locked
       - run: cargo clippy --locked
+      - name: Install smoke test
+        env:
+          BIN: target/debug/rusted
+        run: |
+          sh scripts/install.sh install
+          test -x "$HOME/.local/bin/rusted"
+          if [ "$(uname -s)" = Darwin ]; then
+            app="$HOME/Applications/rusted.app"
+            codesign --verify --strict "$app"
+            plutil -lint "$app/Contents/Info.plist"
+            test -s "$app/Contents/Resources/rusted.icns"
+          else
+            test -f "$HOME/.local/share/applications/rusted.desktop"
+          fi
+          sh scripts/install.sh uninstall
+          test ! -e "$HOME/.local/bin/rusted"
