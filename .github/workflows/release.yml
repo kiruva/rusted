@@ -63,7 +63,7 @@ jobs:
           mkdir "$name"
           cp -r target/release/rusted README.md LICENSE Makefile assets scripts "$name/"
           tar czf "$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: '*.tar.gz'
