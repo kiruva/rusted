@@ -9,9 +9,9 @@ description = "Small Rust IDE built with egui"
 addr2line = "0.27.1"
 alacritty_terminal = "0.26.0"
 anyhow = "1.0.104"
-eframe = "0.37.0"
-egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
-egui_extras = { version = "0.37", default-features = false, features = ["file", "http", "image", "svg", "svg_text"] }
+eframe = "0.38.0"
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+egui_extras = { version = "0.38", default-features = false, features = ["file", "http", "image", "svg", "svg_text"] }
 ignore = "0.4.34"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png"] }
 libc = "0.2.191"
@@ -40,4 +40,4 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-toml-ng = "0.7.0"
 tree-sitter-typescript = "0.23.2"
 tree-sitter-yaml = "0.7.2"
-walkdir = "2.5.0"
+walkdir = "3.0.0"
